@@ -1549,6 +1549,8 @@ function setupEventListeners() {
     const faceRetryBtn = document.getElementById('face-retry-btn');
     if (faceRetryBtn) {
         addFastClickListener(faceRetryBtn, () => {
+            const wasSettings = faceScanIsSettings;
+            const wasReScan = faceScanIsReScan;
             const faceNotFoundEl = document.getElementById('face-not-found');
             if (faceNotFoundEl) {
                 faceNotFoundEl.classList.add('hidden');
@@ -1559,9 +1561,9 @@ function setupEventListeners() {
                 faceScanStatusEl.className = 'face-status';
                 faceScanStatusEl.innerHTML = '<i class="fas fa-camera"></i> Align face in camera frame...';
             }
-            if (faceScanDetailEl) faceScanDetailEl.textContent = 'Blink/head movement slowly';
+            if (faceScanDetailEl) faceScanDetailEl.textContent = 'Hold steady for a moment';
             stopFaceScanFlow();
-            setTimeout(() => startFaceScanFlow(faceScanIsSettings), 300);
+            setTimeout(() => startFaceScanFlow(wasSettings, wasReScan), 120);
         });
     }
 
@@ -1580,7 +1582,7 @@ function setupEventListeners() {
                 faceScanStatusEl.innerHTML = '<i class="fas fa-camera"></i> Align face in camera frame...';
             }
             stopFaceScanFlow();
-            setTimeout(() => startFaceScanFlow(faceScanIsSettings), 300);
+            setTimeout(() => startFaceScanFlow(true, false), 120);
         });
     }
 
@@ -1858,8 +1860,18 @@ function setupEventListeners() {
             if (e.stopPropagation) e.stopPropagation();
         }
         const now = Date.now();
-        if (now - _lastReScanTap < 400) return; // Debounce rapid double-taps
+        if (now - _lastReScanTap < 500) return; // Debounce rapid double-taps
         _lastReScanTap = now;
+
+        // Dismiss open mobile keyboard immediately before switching back to camera view
+        try {
+            if (nicknameInput) nicknameInput.blur();
+            if (document.activeElement && typeof document.activeElement.blur === 'function') {
+                document.activeElement.blur();
+            }
+        } catch(err) {}
+        document.body.classList.remove('keyboard-active');
+        if (nicknameModal) nicknameModal.classList.remove('keyboard-active');
 
         // Remember the user whose profile was active before clicking re-scan
         _reScanOriginUserId = localStorage.getItem('piktalk_face_userid') || myUserId || null;
@@ -1889,6 +1901,10 @@ function setupEventListeners() {
 
         if (profileSetupSection) profileSetupSection.classList.add('hidden');
         if (faceScanSection) faceScanSection.classList.remove('hidden');
+
+        updateInputsState();
+        updateThemeColor();
+        updateActiveModalViewport();
 
         // Immediately reset scan circle UI
         if (faceVideo) {
@@ -6704,13 +6720,14 @@ function computeCentroidDescriptor(samples) {
 const FACE_MODEL_URL   = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api/model';
 const FACE_MATCH_DIST  = 0.33;   // calibrated euclidean distance with consensus centroid (same: 0.12-0.26, different: >=0.34)
 const RESCAN_ORIGIN_MATCH_DIST = 0.25; // strict threshold when re-scanning against the user already on screen
-const FACE_NO_FACE_MAX = 15;     // 15 consecutive misses (~1.5s) before stopping to allow natural head adjustment
+const FACE_NO_FACE_MAX = 24;     // forgiving miss count (~3.5-4s) so mobile users can adjust camera angle during re-scan
 const FACE_LIVENESS_NEEDED = 8;  // fewer frames needed = faster scan completion
 const FACE_DETECT_SIZE = 160;    // downscaled canvas size for fast detection
 const FACE_DESC_SIZE   = 224;    // higher-res input for accurate 128-dim descriptor
 
 // ── Lazy on-demand loader for face-api.js neural network library ──
 let _faceApiScriptLoading = null;
+let _modelsWarmupPromise = null;
 async function ensureFaceApiLoaded() {
     if (typeof faceapi !== 'undefined' && faceapi.nets) return true;
     if (_faceApiScriptLoading) return _faceApiScriptLoading;
@@ -6750,20 +6767,21 @@ async function loadFaceModels() {
         const ok = await ensureFaceApiLoaded();
         if (!ok || typeof faceapi === 'undefined' || !faceapi.nets) {
             faceModelsLoading = false;
-            setTimeout(loadFaceModels, 1500);
+            setTimeout(loadFaceModels, 1200);
             return;
         }
     }
 
-    // Optimize WebGL settings for faster inference
+    // Optimize WebGL settings without disabling texture cleanup (-1 leaks GPU RAM on iOS/Android across re-scans!)
     if (faceapi.tf && typeof faceapi.tf.env === 'function') {
         try {
+            const isMobile = _isMobileUA();
             faceapi.tf.env().set('WEBGL_PACK', true);
-            faceapi.tf.env().set('WEBGL_DELETE_TEXTURE_THRESHOLD', -1);
             faceapi.tf.env().set('WEBGL_FORCE_F16_TEXTURES', true);
-            faceapi.tf.env().set('WEBGL_FLUSH_THRESHOLD', -1);
             faceapi.tf.env().set('WEBGL_LAZILY_UNPACK_FLOAT_TEXTURES', true);
             faceapi.tf.env().set('WEBGL_CPU_FORWARD', false);
+            // Allow TFJS to reclaim stale GPU textures on mobile so 2nd/3rd re-scans stay fast & crash-free
+            faceapi.tf.env().set('WEBGL_DELETE_TEXTURE_THRESHOLD', isMobile ? 0 : 128 * 1024 * 1024);
         } catch(e) {}
     }
 
@@ -6776,21 +6794,22 @@ async function loadFaceModels() {
         faceModelsLoaded = true;
         console.log('[FaceID] Models loaded in background ✓');
 
-        // Pre-warm WebGL shader compilation asynchronously in background without freezing UI/camera
-        setTimeout(async () => {
-            try {
-                const dummy = document.createElement('canvas');
-                dummy.width = FACE_DETECT_SIZE;
-                dummy.height = FACE_DETECT_SIZE;
-                // Warm up both detector and descriptor nets so first real scan is instant
-                const dummyOpts = new faceapi.TinyFaceDetectorOptions({ inputSize: FACE_DETECT_SIZE, scoreThreshold: 0.5 });
-                await faceapi.detectSingleFace(dummy, dummyOpts).withFaceLandmarks().withFaceDescriptor();
-            } catch(w) {}
-        }, 100);
+        // Pre-warm shaders cleanly once (tracked via promise so scan loop doesn't collide)
+        if (!_modelsWarmupPromise) {
+            _modelsWarmupPromise = (async () => {
+                try {
+                    const dummy = document.createElement('canvas');
+                    dummy.width = FACE_DETECT_SIZE;
+                    dummy.height = FACE_DETECT_SIZE;
+                    const dummyOpts = new faceapi.TinyFaceDetectorOptions({ inputSize: FACE_DETECT_SIZE, scoreThreshold: 0.5 });
+                    await faceapi.detectSingleFace(dummy, dummyOpts);
+                } catch(w) {}
+            })();
+        }
     } catch (e) {
-        console.warn('[FaceID] Model load error, retrying in 1.5s:', e);
+        console.warn('[FaceID] Model load error, retrying in 1.2s:', e);
         faceModelsLoading = false;
-        setTimeout(loadFaceModels, 1500);
+        setTimeout(loadFaceModels, 1200);
         return;
     }
     faceModelsLoading = false;
@@ -6829,7 +6848,7 @@ function getDownscaledDetectionCanvas(video, targetSize = 160) {
     }
 }
 
-// Ultra-fast lightweight detector for instant tracking (<5ms on mobile)
+// Ultra-fast lightweight detector for instant tracking (<10ms on mobile)
 async function detectFaceFast(video) {
     if (!faceModelsLoaded || !video || video.readyState < 2) return null;
     const vw = video.videoWidth || 0;
@@ -6847,10 +6866,7 @@ async function detectFaceFast(video) {
     }
 }
 
-// Full descriptor extractor called ONCE upon reaching 100%
-// Uses 224px input directly on the video element for maximum accuracy —
-// higher resolution = more precise 128-dim embedding = better recognition.
-// (160px is only used for fast detection, NOT here for recognition.)
+// Descriptor extractor using 224x224 cropped square canvas — avoids uploading full 640x480+ mobile video frames to GPU
 async function extractFaceDescriptor(video) {
     if (!faceModelsLoaded || !video || video.readyState < 2) return null;
     const vw = video.videoWidth || 0;
@@ -6858,13 +6874,12 @@ async function extractFaceDescriptor(video) {
     if (vw <= 0 || vh <= 0) return null;
 
     try {
-        // 224px on the raw video gives the most accurate 128-dim descriptor
-        const opts = new faceapi.TinyFaceDetectorOptions({ inputSize: FACE_DESC_SIZE, scoreThreshold: 0.10 });
-        let det = await faceapi.detectSingleFace(video, opts).withFaceLandmarks().withFaceDescriptor();
+        const source = getDownscaledDetectionCanvas(video, FACE_DESC_SIZE) || video;
+        const opts = new faceapi.TinyFaceDetectorOptions({ inputSize: FACE_DESC_SIZE, scoreThreshold: 0.12 });
+        let det = await faceapi.detectSingleFace(source, opts).withFaceLandmarks().withFaceDescriptor();
         if (!det || !det.descriptor) {
-            // Fallback: slightly lower threshold, same high-res input
             const fallbackOpts = new faceapi.TinyFaceDetectorOptions({ inputSize: FACE_DESC_SIZE, scoreThreshold: 0.08 });
-            det = await faceapi.detectSingleFace(video, fallbackOpts).withFaceLandmarks().withFaceDescriptor();
+            det = await faceapi.detectSingleFace(source, fallbackOpts).withFaceLandmarks().withFaceDescriptor();
         }
         return det || null;
     } catch (e) {
@@ -7183,32 +7198,36 @@ function processLivenessFrame(video) {
 
 let faceScanIsProcessing = false;
 let _descriptorExtracting = false; // guard: prevent parallel descriptor extraction calls
+let _lastOverlayTick = 0;
+let _lastOverlayPct  = -1;
 
-// ── rAF overlay draw loop (smooth 60fps/120fps continuous progress rendering) ──
-function runFaceScanOverlay() {
+// ── rAF overlay draw loop (frame-rate independent, zero-shadowBlur mobile-fast rendering) ──
+function runFaceScanOverlay(ts) {
     if (!faceScanActive) return;
     const video  = faceScanVideoEl;
     const canvas = faceScanCanvasEl;
     const ctx    = canvas ? canvas.getContext('2d') : null;
 
+    const now = ts || performance.now();
+    const dt  = _lastOverlayTick ? Math.min(0.05, Math.max(0.004, (now - _lastOverlayTick) / 1000)) : 0.016;
+    _lastOverlayTick = now;
+
     const isCameraStreaming = video && video.readyState >= 2;
 
-    // Smooth continuous progression: advance smoothly while streaming
+    // Frame-rate-independent progress (% per second) so 60Hz and 120Hz iPhones advance smoothly
     if (isCameraStreaming && !faceScanLivenessVerified) {
-        const stepRate = (faceScanIsReScan || faceScanIsSettings) ? 2.5 : 3.5;
+        const pctPerSec = (faceScanIsReScan || faceScanIsSettings) ? 85 : 95;
+        const cap = faceCapturedDescriptor ? 100 : 90; // Wait cleanly at 90% until 128-dim descriptor is ready
         if (faceScanFaceInFrame) {
-            // Full speed when face is actively locked
-            faceScanLivenessDisplayProgress = Math.min(100, faceScanLivenessDisplayProgress + stepRate);
-        } else if (faceScanLivenessDisplayProgress < 20) {
-            // Initial smooth warmup so progress never sits frozen at 0%
-            faceScanLivenessDisplayProgress = Math.min(20, faceScanLivenessDisplayProgress + 1.5);
+            faceScanLivenessDisplayProgress = Math.min(cap, faceScanLivenessDisplayProgress + pctPerSec * dt);
+        } else if (faceScanLivenessDisplayProgress < 18) {
+            faceScanLivenessDisplayProgress = Math.min(18, faceScanLivenessDisplayProgress + 35 * dt);
         }
     } else if (!faceScanFaceInFrame && !faceScanLivenessVerified && faceScanLivenessDisplayProgress > 0) {
-        // Smooth gentle decay if face completely leaves frame
-        faceScanLivenessDisplayProgress = Math.max(0, faceScanLivenessDisplayProgress - 0.6);
+        faceScanLivenessDisplayProgress = Math.max(0, faceScanLivenessDisplayProgress - 25 * dt);
     }
 
-    if (canvas && ctx && video && video.readyState >= 2) {
+    if (canvas && ctx && isCameraStreaming) {
         if (canvas.width !== 200 || canvas.height !== 200) {
             canvas.width  = 200;
             canvas.height = 200;
@@ -7216,38 +7235,43 @@ function runFaceScanOverlay() {
         ctx.clearRect(0, 0, 200, 200);
 
         const pct = faceScanLivenessDisplayProgress / 100;
-        
-        // High-tech glowing biometric oval guide
+        // Lightweight outer glow stroke (avoids expensive Canvas2D shadowBlur on iOS Safari CPU)
         ctx.save();
-        ctx.strokeStyle = `rgba(16, 185, 129, ${0.35 + pct * 0.65})`;
-        ctx.lineWidth   = 2.5 + pct * 1.5;
-        ctx.shadowColor = '#10b981';
-        ctx.shadowBlur  = 6 + pct * 8;
+        ctx.strokeStyle = `rgba(16, 185, 129, ${(0.18 + pct * 0.25).toFixed(2)})`;
+        ctx.lineWidth   = 6 + pct * 3;
+        ctx.beginPath();
+        ctx.ellipse(100, 100, 56, 76, 0, 0, 2 * Math.PI);
+        ctx.stroke();
+
+        ctx.strokeStyle = `rgba(16, 185, 129, ${(0.45 + pct * 0.55).toFixed(2)})`;
+        ctx.lineWidth   = 2.5 + pct * 1.2;
         ctx.beginPath();
         ctx.ellipse(100, 100, 56, 76, 0, 0, 2 * Math.PI);
         ctx.stroke();
         ctx.restore();
     }
 
-    // Update status UI text and progress bar smoothly at 60fps/120fps with sub-pixel precision
+    // Throttle DOM writes to when integer % changes to prevent 120Hz layout/paint thrashing on mobile
     const displayPercent = Math.floor(faceScanLivenessDisplayProgress);
-    const progressBar = document.getElementById(faceScanIsSettings ? 'settings-scan-progress-bar' : 'scan-progress-bar');
-    if (progressBar) {
-        progressBar.style.width = faceScanLivenessDisplayProgress.toFixed(1) + '%';
-    }
-
-    if (faceScanStatusEl && faceScanActive && !faceScanLivenessVerified) {
-        faceScanStatusEl.className = 'face-status';
-        let textSpan = faceScanStatusEl.querySelector('.scan-status-text');
-        const statusText = (displayPercent >= 100) ? 'Authenticating...' : `Scanning (${displayPercent}%)`;
-        if (!textSpan || !faceScanStatusEl.querySelector('.fa-circle-notch')) {
-            faceScanStatusEl.innerHTML = `<i class="fas fa-circle-notch fa-spin"></i> <span class="scan-status-text">${statusText}</span>`;
-        } else {
-            textSpan.textContent = statusText;
+    if (displayPercent !== _lastOverlayPct) {
+        _lastOverlayPct = displayPercent;
+        const progressBar = document.getElementById(faceScanIsSettings ? 'settings-scan-progress-bar' : 'scan-progress-bar');
+        if (progressBar) {
+            progressBar.style.width = displayPercent + '%';
+        }
+        if (faceScanStatusEl && faceScanActive && !faceScanLivenessVerified) {
+            faceScanStatusEl.className = 'face-status';
+            let textSpan = faceScanStatusEl.querySelector('.scan-status-text');
+            const statusText = (displayPercent >= 100) ? 'Authenticating...' : `Scanning (${displayPercent}%)`;
+            if (!textSpan || !faceScanStatusEl.querySelector('.fa-circle-notch')) {
+                faceScanStatusEl.innerHTML = `<i class="fas fa-circle-notch fa-spin"></i> <span class="scan-status-text">${statusText}</span>`;
+            } else {
+                textSpan.textContent = statusText;
+            }
         }
     }
 
-    // Check completion: when bar reaches 100% and descriptor is captured
+    // Check completion: only trigger once bar reaches 100% AND descriptor is captured
     if (faceScanLivenessDisplayProgress >= 100 && !faceScanLivenessVerified && faceCapturedDescriptor) {
         faceScanLivenessVerified = true;
         _onFaceScanComplete();
@@ -7257,7 +7281,7 @@ function runFaceScanOverlay() {
     faceScanAnimationId = requestAnimationFrame(runFaceScanOverlay);
 }
 
-// ── Main async detection loop (lightweight continuous tracking) ──
+// ── Sequential detection & extraction loop (prevents mobile WebGL GPU thread contention) ──
 async function runFaceScanLoop() {
     if (!faceScanActive || faceScanLivenessVerified) return;
     // Guard: stop if profile setup is visible (login scan only)
@@ -7266,15 +7290,14 @@ async function runFaceScanLoop() {
         return;
     }
 
-    const isMobileDevice = /Mobi|Android|iPhone|iPad|iPod/i.test(navigator.userAgent) || window.innerWidth <= 768;
-    // Face in frame: run as fast as possible (rAF-driven). No face: poll every 150ms (snappy, not wasteful).
-    const loopDelay = faceScanFaceInFrame ? (isMobileDevice ? 60 : 40) : 150;
+    const isMobileDevice = _isMobileUA() || window.innerWidth <= 768;
+    const loopDelay = faceScanFaceInFrame ? (isMobileDevice ? 90 : 50) : 140;
 
     const video = faceScanVideoEl;
 
     // Wait for video to be ready
     if (!video || video.readyState < 2) {
-        if (faceScanActive) faceScanTimerId = setTimeout(runFaceScanLoop, isMobileDevice ? 150 : 80);
+        if (faceScanActive) faceScanTimerId = setTimeout(runFaceScanLoop, isMobileDevice ? 120 : 70);
         return;
     }
 
@@ -7290,14 +7313,19 @@ async function runFaceScanLoop() {
                 faceScanStatusEl.innerHTML = '<i class="fas fa-circle-notch fa-spin"></i> <span class="scan-status-text">Initializing AI Engine...</span>';
             }
         }
-        if (faceScanDetailEl) faceScanDetailEl.textContent = 'Loading neural network models...';
-        if (faceScanActive)   faceScanTimerId = setTimeout(runFaceScanLoop, isMobileDevice ? 150 : 80);
+        if (faceScanDetailEl) faceScanDetailEl.textContent = 'Preparing face recognition...';
+        if (faceScanActive)   faceScanTimerId = setTimeout(runFaceScanLoop, isMobileDevice ? 140 : 80);
         return;
+    }
+
+    // Wait cleanly for any one-time shader warmup to finish before running inference
+    if (_modelsWarmupPromise) {
+        try { await _modelsWarmupPromise; } catch(e) {}
     }
 
     // Prevent overlapping async frames
     if (faceScanIsProcessing) {
-        if (faceScanActive) faceScanTimerId = setTimeout(runFaceScanLoop, 30);
+        if (faceScanActive) faceScanTimerId = setTimeout(runFaceScanLoop, 40);
         return;
     }
 
@@ -7305,16 +7333,34 @@ async function runFaceScanLoop() {
     const faceNotFoundEl = document.getElementById(faceScanIsSettings ? 'settings-face-not-found' : 'face-not-found');
 
     try {
-        // Fast lightweight face tracking
-        const detection = await detectFaceFast(video);
+        // Sequential pipeline:
+        // If we already detected a face and still need descriptor samples (< 2), run extractFaceDescriptor
+        // directly (it detects + extracts landmarks + 128-dim descriptor in one pass — zero parallel GPU contention!).
+        let hasFace = false;
+        if (faceScanFaceInFrame && _descriptorSamples.length < 2) {
+            _descriptorExtracting = true;
+            const fullDet = await extractFaceDescriptor(video);
+            _descriptorExtracting = false;
+            if (!faceScanActive || faceScanLivenessVerified) return;
 
-        if (!faceScanActive || faceScanLivenessVerified) return;
+            if (fullDet && fullDet.descriptor) {
+                hasFace = true;
+                _descriptorSamples.push(fullDet.descriptor);
+                faceCapturedDescriptor = computeCentroidDescriptor(_descriptorSamples);
+            } else if (fullDet) {
+                hasFace = true;
+            }
+        } else {
+            // Fast 160x160 check before face lock (or after 2 samples are already captured)
+            const detection = await detectFaceFast(video);
+            if (!faceScanActive || faceScanLivenessVerified) return;
+            hasFace = !!detection;
+        }
 
-        if (!detection) {
+        if (!hasFace) {
             faceNoFaceCount++;
             faceScanFaceInFrame = false;
             if (faceNoFaceCount >= FACE_NO_FACE_MAX) {
-                // Show face-not-found UI
                 stopFaceScanFlow();
                 if (faceScanStatusEl) {
                     faceScanStatusEl.className = 'face-status error';
@@ -7332,26 +7378,18 @@ async function runFaceScanLoop() {
         faceScanFaceInFrame = true;
         faceNoFaceCount = 0;
         if (faceNotFoundEl) faceNotFoundEl.classList.add('hidden');
-        if (faceScanDetailEl) faceScanDetailEl.textContent = "You're too hot to handle...";
+        if (faceScanDetailEl) faceScanDetailEl.textContent = "Hold steady...";
 
-        // Sample multi-frame consensus descriptors while scan progress advances
-        if (_descriptorSamples.length < 3 && !_descriptorExtracting) {
-            _descriptorExtracting = true;
-            extractFaceDescriptor(video).then(fullDet => {
-                _descriptorExtracting = false;
-                if (fullDet && fullDet.descriptor && faceScanActive) {
-                    _descriptorSamples.push(fullDet.descriptor);
-                    faceCapturedDescriptor = computeCentroidDescriptor(_descriptorSamples);
-                    if (faceScanLivenessDisplayProgress >= 100 && !faceScanLivenessVerified && faceCapturedDescriptor) {
-                        faceScanLivenessVerified = true;
-                        _onFaceScanComplete();
-                    }
-                }
-            }).catch(() => { _descriptorExtracting = false; });
+        // If progress reached 100% right as descriptor completed, let overlay finish cleanly
+        if (faceScanLivenessDisplayProgress >= 100 && !faceScanLivenessVerified && faceCapturedDescriptor) {
+            faceScanLivenessVerified = true;
+            _onFaceScanComplete();
         }
     } catch(err) {
+        _descriptorExtracting = false;
         console.warn('[FaceID] Scan loop error:', err);
     } finally {
+        _descriptorExtracting = false;
         faceScanIsProcessing = false;
         if (faceScanActive && !faceScanLivenessVerified) {
             faceScanTimerId = setTimeout(runFaceScanLoop, loopDelay);
@@ -7428,59 +7466,57 @@ async function _onFaceScanComplete() {
         return;
     }
 
-    // ── Step 2: No local match → query server for cross-device match ──
-    if (faceScanStatusEl) {
-        faceScanStatusEl.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Checking identity across devices...';
-    }
-
-    try {
-        const resp = await fetch('/api/face/match', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                descriptor: Array.from(descriptor),
-                isReScan: faceScanIsReScan,
-                originUserId: _reScanOriginUserId
-            })
-        });
-        if (resp.ok) {
-            const data = await resp.json();
-            if (data.matched && data.nickname && data.nickname.trim()) {
-                console.log('[FaceID] Cross-device match found! User:', data.faceUserId, 'dist:', data.distance);
-                // Restore the user on this new device
-                localStorage.setItem('piktalk_face_userid', data.faceUserId);
-                myUserId = data.faceUserId;
-                sessionStorage.setItem('piktalk_userId', data.faceUserId);
-
-                // Capture latest face snapshot from camera (without mutating biometric template)
-                saveBiometrics(null, faceScanVideoEl);
-
-                // Save their profile locally with recognized nickname and latest photo
-                if (data.nickname) {
-                    localStorage.setItem('piktalk_face_nickname', data.nickname);
-                } else {
-                    localStorage.removeItem('piktalk_face_nickname');
-                }
-                
-                const profKey = `piktalk_profile_${data.faceUserId}`;
-                localStorage.setItem(profKey, JSON.stringify({ nickname: data.nickname || '', profilePic: myProfilePic || data.profilePic || null }));
-
-                saveUserInDatabase(data.faceUserId, descriptor, data.nickname || '', myProfilePic || data.profilePic || null);
-                if (descriptor) {
-                    localStorage.setItem('piktalk_face_descriptor', JSON.stringify(Array.from(descriptor)));
-                }
-
-                if (descriptor) {
-                    _syncFaceToServer(data.faceUserId, descriptor, data.nickname || '', myProfilePic || data.profilePic || null);
-                }
-
-                handleScanSuccess('Welcome back! (Recognized across devices)');
-                _reScanOriginUserId = null;
-                return;
-            }
+    // ── Step 2: No local match → query server for cross-device match (bounded timeout so mobile never hangs) ──
+    if (descriptor && navigator.onLine !== false) {
+        if (faceScanStatusEl) {
+            faceScanStatusEl.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Checking identity...';
         }
-    } catch(e) {
-        console.warn('[FaceID] Server match failed, continuing as new user:', e);
+
+        try {
+            const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+            const abortTimer = ctrl ? setTimeout(() => ctrl.abort(), 3000) : null;
+            const resp = await fetch('/api/face/match', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                signal: ctrl ? ctrl.signal : undefined,
+                body: JSON.stringify({
+                    descriptor: Array.from(descriptor),
+                    isReScan: faceScanIsReScan,
+                    originUserId: _reScanOriginUserId
+                })
+            });
+            if (abortTimer) clearTimeout(abortTimer);
+            if (resp.ok) {
+                const data = await resp.json();
+                if (data.matched && data.nickname && data.nickname.trim()) {
+                    console.log('[FaceID] Cross-device match found! User:', data.faceUserId, 'dist:', data.distance);
+                    localStorage.setItem('piktalk_face_userid', data.faceUserId);
+                    myUserId = data.faceUserId;
+                    sessionStorage.setItem('piktalk_userId', data.faceUserId);
+
+                    saveBiometrics(null, faceScanVideoEl);
+
+                    if (data.nickname) {
+                        localStorage.setItem('piktalk_face_nickname', data.nickname);
+                    } else {
+                        localStorage.removeItem('piktalk_face_nickname');
+                    }
+                    
+                    const profKey = `piktalk_profile_${data.faceUserId}`;
+                    localStorage.setItem(profKey, JSON.stringify({ nickname: data.nickname || '', profilePic: myProfilePic || data.profilePic || null }));
+
+                    saveUserInDatabase(data.faceUserId, descriptor, data.nickname || '', myProfilePic || data.profilePic || null);
+                    localStorage.setItem('piktalk_face_descriptor', JSON.stringify(Array.from(descriptor)));
+                    _syncFaceToServer(data.faceUserId, descriptor, data.nickname || '', myProfilePic || data.profilePic || null);
+
+                    handleScanSuccess('Welcome back!');
+                    _reScanOriginUserId = null;
+                    return;
+                }
+            }
+        } catch(e) {
+            console.warn('[FaceID] Server match skipped/timed out, continuing as new user:', e);
+        }
     }
 
     // ── Step 3: Truly new user — create profile ──
@@ -7534,9 +7570,10 @@ function saveBiometrics(signature, video) {
         }
         
         if (!video) return;
+        const thumbSize = 240;
         const thumbCanvas = document.createElement('canvas');
-        thumbCanvas.width = 400;
-        thumbCanvas.height = 400;
+        thumbCanvas.width = thumbSize;
+        thumbCanvas.height = thumbSize;
         const thumbCtx = thumbCanvas.getContext('2d');
         
         const vw = video.videoWidth || 0;
@@ -7549,9 +7586,9 @@ function saveBiometrics(signature, video) {
         try {
             if (vw > 0 && vh > 0) {
                 // Mirror horizontally to match front selfie camera preview
-                thumbCtx.translate(400, 0);
+                thumbCtx.translate(thumbSize, 0);
                 thumbCtx.scale(-1, 1);
-                thumbCtx.drawImage(video, sx, sy, size, size, 0, 0, 400, 400);
+                thumbCtx.drawImage(video, sx, sy, size, size, 0, 0, thumbSize, thumbSize);
                 thumbCtx.setTransform(1, 0, 0, 1, 0, 0);
                 capturedOk = true;
             }
@@ -7561,16 +7598,16 @@ function saveBiometrics(signature, video) {
         
         if (!capturedOk && _downscaleCanvas) {
             try {
-                thumbCtx.translate(400, 0);
+                thumbCtx.translate(thumbSize, 0);
                 thumbCtx.scale(-1, 1);
-                thumbCtx.drawImage(_downscaleCanvas, 0, 0, _downscaleCanvas.width, _downscaleCanvas.height, 0, 0, 400, 400);
+                thumbCtx.drawImage(_downscaleCanvas, 0, 0, _downscaleCanvas.width, _downscaleCanvas.height, 0, 0, thumbSize, thumbSize);
                 thumbCtx.setTransform(1, 0, 0, 1, 0, 0);
                 capturedOk = true;
             } catch(e) {}
         }
         
         if (capturedOk) {
-            const avatarDataURL = thumbCanvas.toDataURL('image/jpeg', 0.92);
+            const avatarDataURL = thumbCanvas.toDataURL('image/jpeg', 0.84);
             myProfilePic = avatarDataURL;
             
             // Update nickname modal avatar preview immediately
@@ -7644,6 +7681,8 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
     faceCapturedDescriptor = null;
     _descriptorSamples     = [];
     _descriptorExtracting  = false;
+    _lastOverlayTick       = 0;
+    _lastOverlayPct        = -1;
 
     if (isSettings) {
         faceScanVideoEl  = settingsVideo;
@@ -7680,7 +7719,7 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
 
     if (faceScanStatusEl) {
         faceScanStatusEl.className = 'face-status';
-        faceScanStatusEl.innerHTML = '<i class="fas fa-circle-notch fa-spin"></i> <span class="scan-status-text">Scanning (0%)</span>';
+        faceScanStatusEl.innerHTML = '<i class="fas fa-circle-notch fa-spin"></i> <span class="scan-status-text">Starting Camera...</span>';
     }
     const initialBar = document.getElementById(isSettings ? 'settings-scan-progress-bar' : 'scan-progress-bar');
     if (initialBar) initialBar.style.width = '0%';
@@ -7696,23 +7735,27 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
         faceScanVideoEl.classList.remove('ready');
     }
 
-    // 640×480 opens ~3× faster than 1280×720 on mobile — ideal for instant face detection
-    const videoConstraints = {
-        facingMode: 'user',
-        width: { ideal: 640 },
-        height: { ideal: 480 }
-    };
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        if (faceScanStatusEl) {
+            faceScanStatusEl.className = 'face-status error';
+            faceScanStatusEl.innerHTML = '<i class="fas fa-exclamation-triangle"></i> Camera Unavailable';
+        }
+        return;
+    }
+
+    // Portrait-friendly square constraint on mobile avoids camera sensor mode-switching delay
+    const isMob = _isMobileUA();
+    const videoConstraints = isMob
+        ? { facingMode: 'user', width: { ideal: 480 }, height: { ideal: 480 } }
+        : { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } };
 
     const getCamStream = () => navigator.mediaDevices.getUserMedia({ video: videoConstraints })
-        .catch(() => new Promise(res => setTimeout(res, 120)).then(() => navigator.mediaDevices.getUserMedia({ video: videoConstraints })))
-        .catch(() => navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 480 }, height: { ideal: 360 } } }))
-        .catch(() => navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' } }))
+        .catch(() => new Promise(res => setTimeout(res, 100)).then(() => navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' } })))
         .catch(() => navigator.mediaDevices.getUserMedia({ video: true }));
 
     getCamStream()
         .then(stream => {
             if (!faceScanActive) {
-                // If scan was cancelled while requesting camera, immediately stop tracks
                 try {
                     stream.getTracks().forEach(t => { try { t.stop(); } catch(e) {} });
                 } catch(e) {}
@@ -7756,8 +7799,8 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
                         faceScanVideoEl.classList.add('ready');
                     }
 
-                    // Camera settle buffer (220ms for rescan, 60ms for instant login)
-                    const WARMUP_MS = (faceScanIsReScan || faceScanIsSettings) ? 220 : 60;
+                    // Snappy camera settle buffer
+                    const WARMUP_MS = (faceScanIsReScan || faceScanIsSettings) ? 80 : 50;
                     if (faceScanTimerId) clearTimeout(faceScanTimerId);
                     faceScanTimerId = setTimeout(() => {
                         if (!faceScanActive) return;
@@ -7770,13 +7813,14 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
                                 faceScanStatusEl.innerHTML = '<i class="fas fa-circle-notch fa-spin"></i> <span class="scan-status-text">Scanning (0%)</span>';
                             }
                         }
-                        if (faceScanDetailEl && !faceScanIsSettings) faceScanDetailEl.textContent = "You're too hot to handle...";
+                        if (faceScanDetailEl && !faceScanIsSettings) faceScanDetailEl.textContent = 'Hold steady...';
                         if (faceScanTimerId) clearTimeout(faceScanTimerId);
-                        faceScanTimerId = setTimeout(runFaceScanLoop, 20);
+                        faceScanTimerId = setTimeout(runFaceScanLoop, 15);
                     }, WARMUP_MS);
 
                     // Start overlay animation immediately
                     if (faceScanAnimationId) cancelAnimationFrame(faceScanAnimationId);
+                    _lastOverlayTick = performance.now();
                     faceScanAnimationId = requestAnimationFrame(runFaceScanOverlay);
                 };
 
@@ -7802,7 +7846,7 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
                 faceScanStatusEl.innerHTML = '<i class="fas fa-exclamation-triangle"></i> Camera Blocked';
             }
             if (faceScanDetailEl) {
-                faceScanDetailEl.textContent = 'Please allow camera permissions or click Demo Mode to proceed.';
+                faceScanDetailEl.textContent = 'Please allow camera permissions to scan your face.';
             }
         });
 }
@@ -7810,6 +7854,9 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
 function stopFaceScanFlow() {
     faceScanActive = false;
     _descriptorExtracting = false;
+    faceScanIsProcessing = false;
+    _lastOverlayTick = 0;
+    _lastOverlayPct = -1;
     if (_zoomLockInterval) { clearInterval(_zoomLockInterval); _zoomLockInterval = null; }
     if (faceScanTimerId) { clearTimeout(faceScanTimerId); faceScanTimerId = null; }
     if (faceScanAnimationId) { cancelAnimationFrame(faceScanAnimationId); faceScanAnimationId = null; }
@@ -7820,6 +7867,7 @@ function stopFaceScanFlow() {
         faceScanStream = null;
     }
     if (faceScanVideoEl) {
+        faceScanVideoEl.onloadedmetadata = null;
         try { faceScanVideoEl.pause(); } catch(e) {}
         faceScanVideoEl.classList.remove('ready');
         try { faceScanVideoEl.srcObject = null; } catch(e) {}
@@ -7895,13 +7943,16 @@ function handleScanSuccess(statusText) {
             // Transition view
             if (faceScanSection) faceScanSection.classList.add('hidden');
             if (profileSetupSection) profileSetupSection.classList.remove('hidden');
+            updateInputsState();
         } else {
             // First time login or new user on re-scan - clear nickname field and prompt new person to type their name
             myNickname = '';
             if (nicknameInput) {
                 nicknameInput.value = '';
                 nicknameInput.placeholder = 'Enter Nickname...';
-                setTimeout(() => { try { nicknameInput.focus(); } catch(e) {} }, 150);
+                if (!_isMobileUA()) {
+                    setTimeout(() => { try { nicknameInput.focus(); } catch(e) {} }, 100);
+                }
             }
             
             // Ensure the freshly captured face is shown in the preview
@@ -7922,8 +7973,9 @@ function handleScanSuccess(statusText) {
 
             if (faceScanSection) faceScanSection.classList.add('hidden');
             if (profileSetupSection) profileSetupSection.classList.remove('hidden');
+            updateInputsState();
         }
-    }, faceScanIsReScan ? 240 : 80);
+    }, faceScanIsReScan ? 120 : 60);
 }
 
 // Failure feedback flow
