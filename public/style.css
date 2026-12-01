@@ -65,21 +65,22 @@ html, body, button, .btn, .btn-icon, a, input, select, textarea {
     touch-action: manipulation;
 }
 
-/* Performance: promote image/video elements to their own layer */
-img, video {
+/* Performance: promote image elements to their own layer (avoid content-visibility on video — breaks iOS camera preview) */
+img {
     content-visibility: auto;
 }
 
 html {
     background-color: var(--bg-dark);
     transition: background-color 0.3s ease;
+    overscroll-behavior: none;
+    -webkit-text-size-adjust: 100%;
 }
 
 html.modal-open,
 body.modal-open {
     background-color: #0f172a !important;
     overflow: hidden !important;
-    position: fixed !important;
     width: 100% !important;
     height: 100% !important;
 }
@@ -104,8 +105,10 @@ body {
     background-color: var(--bg-dark);
     color: var(--text-main);
     overflow: hidden;
+    overscroll-behavior: none;
     height: 100vh;
-    width: 100vw;
+    height: 100dvh;
+    width: 100%;
     transition: background-color 0.3s ease;
 }
 
@@ -1260,8 +1263,8 @@ body.light-mode .bubble-timestamp {
 
 @media (max-width: 600px) {
     .img-lightbox-toolbar {
-        top: 12px;
-        right: 14px;
+        top: calc(12px + env(safe-area-inset-top, 0px));
+        right: calc(14px + env(safe-area-inset-right, 0px));
         gap: 8px;
     }
     .lightbox-dl-btn {
@@ -2489,6 +2492,12 @@ body.light-mode .waveform-bar {
 /* Mobile Responsiveness */
 @media (max-width: 768px) {
 
+    /* Pause continuous background rotation & heavy backdrop blurs on mobile/iPhone for 60fps smooth scrolling */
+    .animated-bg::after {
+        animation: none !important;
+        will-change: auto !important;
+    }
+
     /* Mobile performance & GPU acceleration */
     .glass-card,
     .modal-content,
@@ -2500,12 +2509,16 @@ body.light-mode .waveform-bar {
         backface-visibility: hidden;
     }
 
-    /* Lighten heavy backdrop blur on mobile to eliminate GPU lag */
+    /* Disable heavy backdrop blur on mobile to eliminate iOS Safari GPU frame drops */
     .glass-card,
     .modal-content,
-    .settings-modal-box {
-        backdrop-filter: blur(8px) !important;
-        -webkit-backdrop-filter: blur(8px) !important;
+    .settings-modal-box,
+    .wa-typing-bubble,
+    .msg-action-btn,
+    .quick-react-menu,
+    .attach-menu {
+        backdrop-filter: none !important;
+        -webkit-backdrop-filter: none !important;
     }
 
     .chat-messages {
@@ -2513,9 +2526,15 @@ body.light-mode .waveform-bar {
         overscroll-behavior: contain;
     }
 
-    /* Prevent iOS Safari auto-zoom on input focus */
+    /* Prevent iOS Safari auto-zoom on ANY input, password, select, or textarea focus */
+    input,
     input[type="text"],
-    textarea {
+    input[type="password"],
+    input[type="search"],
+    input[type="email"],
+    input[type="number"],
+    textarea,
+    select {
         font-size: 16px !important;
     }
 
@@ -2584,6 +2603,7 @@ body.light-mode .waveform-bar {
 
     body.keyboard-active #chat-view.active {
         height: var(--viewport-height, 100dvh) !important;
+        top: var(--viewport-top, 0px) !important;
     }
 
     .main-hero {
@@ -4385,16 +4405,6 @@ body.light-mode .reply-quote:hover { background: rgba(0, 0, 0, 0.08); }
 @keyframes aiPulse {
     0%, 100% { transform: scale(0.6); opacity: 0.4; }
     50% { transform: scale(1.2); opacity: 1; }
-}
-
-@media (max-width: 768px) {
-    .btn-ai {
-        width: 40px;
-        height: 40px;
-        min-width: 40px;
-        padding: 0;
-        font-size: 0.75rem;
-    }
 }
 
 /* â”€â”€ Biometric Face ID Auth Styling â”€â”€ */
@@ -6601,4 +6611,113 @@ body.light-mode .editor-select {
 /* V2T badge indicator on the bubble — tiny mic icon below timestamp */
 .v2t-tts-btn i {
     pointer-events: none;
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   MOBILE & iOS SAFARI (iPhone) SMOOTHNESS & BUG FIXES
+   ═══════════════════════════════════════════════════════════════ */
+@media (hover: none), (pointer: coarse) {
+    /* Prevent sticky :hover states on iPhone Safari after tapping */
+    .message:hover .msg-action-bar {
+        opacity: 0;
+        pointer-events: none;
+    }
+    .message.action-visible .msg-action-bar {
+        opacity: 1 !important;
+        pointer-events: auto !important;
+    }
+}
+
+@media (max-width: 768px) {
+    /* Disable native iOS callout sheet on UI controls & bubbles during long-press */
+    .btn,
+    .btn-icon,
+    .btn-icon-small,
+    .attach-item,
+    .ai-reply-chip,
+    .voice-bubble,
+    .bubble-file,
+    .bubble-poll,
+    .bubble-location {
+        -webkit-touch-callout: none;
+        user-select: none;
+        -webkit-user-select: none;
+    }
+
+    /* Allow text selection only inside plain text bubbles when desired, without iOS callout fighting long-press */
+    .message .bubble {
+        -webkit-touch-callout: none;
+    }
+
+    /* Keep action bar inside screen bounds on narrow phones */
+    .message.sent .msg-action-bar {
+        right: auto;
+        left: 0;
+        top: auto;
+        bottom: calc(100% + 6px);
+        transform: none;
+    }
+    .message.received .msg-action-bar {
+        left: 0;
+        right: auto;
+        top: auto;
+        bottom: calc(100% + 6px);
+        transform: none;
+    }
+
+    /* Safe-area & dynamic viewport caps for all modals on iPhone */
+    .settings-modal-box,
+    .members-modal-box,
+    .poll-modal-card,
+    .image-editor-box,
+    .crop-modal-box {
+        max-height: calc(var(--viewport-height, 100dvh) - 24px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)) !important;
+    }
+
+    .settings-body,
+    .members-list-wrap,
+    .poll-modal-body,
+    .image-editor-body {
+        -webkit-overflow-scrolling: touch;
+        overscroll-behavior: contain;
+    }
+
+    /* Keep attachment menu inside mobile viewport */
+    .attach-menu {
+        left: 8px;
+        right: 8px;
+        max-width: calc(100vw - 16px);
+        bottom: calc(100% + 10px);
+    }
+
+    /* V2T panel fits comfortably above mobile input & keyboard */
+    .v2t-recording-panel {
+        max-height: 46dvh;
+        overflow-y: auto;
+        -webkit-overflow-scrolling: touch;
+    }
+}
+
+/* Narrow iPhones (iPhone SE, 12/13 mini, 360px-400px screens) */
+@media (max-width: 400px) {
+    .chat-input-row {
+        gap: 4px !important;
+    }
+    .btn-mic,
+    .btn-send,
+    .btn-ai,
+    .btn-vm {
+        width: 34px !important;
+        height: 34px !important;
+        min-width: 34px !important;
+        max-width: 34px !important;
+        font-size: 0.8rem !important;
+    }
+    .btn-ai {
+        font-size: 0.68rem !important;
+    }
+    .chat-input-area .input-wrapper-chat input,
+    .chat-input-area .input-wrapper-chat textarea {
+        padding: 8px 34px 8px 40px !important;
+    }
 }

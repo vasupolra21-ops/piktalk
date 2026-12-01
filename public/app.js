@@ -22,10 +22,18 @@ window.fetch = async function(...args) {
 };
 
 // ─────────────────────────────────────────────────────────────
+// Device helpers
+const _isIOSDevice = () => /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const _isMobileUA = () => /Mobi|Android|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+
 // ─────────────────────────────────────────────────────────────
-// SOUND MANAGER — respects device silent/mute state & settings
+// SOUND MANAGER — respects device silent/mute state & unlocks iOS audio
 // ─────────────────────────────────────────────────────────────
 const SoundManager = (() => {
+    let _unlocked = false;
+
     function isSoundEnabled() {
         const pref = localStorage.getItem('piktalk_sound_enabled');
         return pref === null ? true : pref === 'true';
@@ -33,6 +41,28 @@ const SoundManager = (() => {
 
     function setSoundEnabled(enabled) {
         localStorage.setItem('piktalk_sound_enabled', enabled ? 'true' : 'false');
+    }
+
+    function unlock(audioEl) {
+        if (_unlocked || !audioEl) return;
+        _unlocked = true;
+        try {
+            const wasMuted = audioEl.muted;
+            audioEl.muted = true;
+            const p = audioEl.play();
+            if (p && typeof p.then === 'function') {
+                p.then(() => {
+                    audioEl.pause();
+                    audioEl.currentTime = 0;
+                    audioEl.muted = wasMuted;
+                }).catch(() => {
+                    audioEl.muted = wasMuted;
+                    _unlocked = false;
+                });
+            }
+        } catch (e) {
+            _unlocked = false;
+        }
     }
 
     async function play(audioEl) {
@@ -51,7 +81,17 @@ const SoundManager = (() => {
         }
     }
 
-    return { play, isSoundEnabled, setSoundEnabled };
+    return { play, unlock, isSoundEnabled, setSoundEnabled };
+})();
+
+// Unlock notification audio on first user tap (required on iPhone Safari)
+(function setupIOSAudioUnlock() {
+    const onFirstGesture = () => {
+        const el = document.getElementById('msg-sound');
+        if (el) SoundManager.unlock(el);
+    };
+    document.addEventListener('touchstart', onFirstGesture, { once: true, passive: true });
+    document.addEventListener('click', onFirstGesture, { once: true, passive: true });
 })();
 
 // Initialize Socket.io – websocket-first with permanent auto-reconnect and zero-latency recovery
@@ -134,11 +174,14 @@ function addFastClickListener(element, handler) {
     let touchMoved = false;
 
     element.addEventListener('touchstart', (e) => {
+        if (element.disabled) return;
         if (e.touches && e.touches.length === 1) {
             startX = e.touches[0].clientX;
             startY = e.touches[0].clientY;
             touchMoved = false;
             element.classList.add('touch-active');
+        } else {
+            touchMoved = true;
         }
     }, { passive: true });
 
@@ -146,7 +189,7 @@ function addFastClickListener(element, handler) {
         if (e.touches && e.touches.length === 1) {
             const dx = Math.abs(e.touches[0].clientX - startX);
             const dy = Math.abs(e.touches[0].clientY - startY);
-            if (dx > 20 || dy > 20) {
+            if (dx > 14 || dy > 14) {
                 touchMoved = true;
                 element.classList.remove('touch-active');
             }
@@ -155,23 +198,25 @@ function addFastClickListener(element, handler) {
 
     element.addEventListener('touchend', (e) => {
         element.classList.remove('touch-active');
-        if (touchMoved) return;
+        if (element.disabled || touchMoved) return;
         if (e.changedTouches && e.changedTouches.length === 1) {
             const dx = Math.abs(e.changedTouches[0].clientX - startX);
             const dy = Math.abs(e.changedTouches[0].clientY - startY);
-            if (dx < 24 && dy < 24) {
+            if (dx < 18 && dy < 18) {
                 touchHandled = true;
                 handler(e);
-                setTimeout(() => { touchHandled = false; }, 300);
+                setTimeout(() => { touchHandled = false; }, 380);
             }
         }
     }, { passive: true });
 
     element.addEventListener('touchcancel', () => {
+        touchMoved = true;
         element.classList.remove('touch-active');
     }, { passive: true });
 
     element.addEventListener('click', (e) => {
+        if (element.disabled) return;
         if (touchHandled) {
             e.preventDefault();
             return;
@@ -659,40 +704,40 @@ function focusNewMessage(msgEl, isSentByMe = false) {
 function initViewportHandler() {
     const chatView = document.getElementById('chat-view');
     let vpResizeHandler = null;
+    let vpScrollRaf = null;
 
     function applyKeyboardHeight() {
         if (!window.visualViewport || !chatView) return;
         const vv = window.visualViewport;
         const vh = Math.round(vv.height);
+        const vt = Math.max(0, Math.round(vv.offsetTop));
 
-        // Keep page scroll locked at 0 on iOS to prevent view shift
+        // Keep layout page scroll locked at 0
         if (window.scrollY !== 0) window.scrollTo(0, 0);
         if (document.body.scrollTop !== 0) document.body.scrollTop = 0;
 
-        // Only set height — never set top. Keep position:fixed;top:0 from CSS.
-        // Setting top from vv.offsetTop causes the view to jump on iOS.
+        // Track both height AND offsetTop so iOS Safari keyboard scroll never pushes the chat header off-screen
         document.documentElement.style.setProperty('--viewport-height', vh + 'px');
+        document.documentElement.style.setProperty('--viewport-top', vt + 'px');
         chatView.style.setProperty('height', vh + 'px', 'important');
-        chatView.style.setProperty('top', '0px', 'important');
+        chatView.style.setProperty('top', vt + 'px', 'important');
         chatView.style.setProperty('left', '0px', 'important');
 
-        // Scroll to bottom so latest message stays visible above keyboard
-        scrollToBottom();
-        requestAnimationFrame(() => scrollToBottom(false));
-        setTimeout(() => scrollToBottom(true), 60);
+        scrollToBottom(false);
         updateActiveModalViewport();
     }
 
     function clearKeyboardHeight() {
         document.documentElement.style.removeProperty('--viewport-height');
+        document.documentElement.style.removeProperty('--viewport-top');
         if (!chatView) return;
         // Remove inline styles — CSS 100dvh takes back over
         chatView.style.removeProperty('height');
         chatView.style.removeProperty('top');
         chatView.style.removeProperty('left');
         // Scroll to bottom after keyboard dismisses too
-        setTimeout(scrollToBottom, 50);
-        setTimeout(scrollToBottom, 150);
+        setTimeout(() => scrollToBottom(false), 60);
+        setTimeout(() => scrollToBottom(false), 200);
     }
 
     // Prevent iOS page scroll (it creates white gaps)
@@ -709,12 +754,17 @@ function initViewportHandler() {
                 document.body.scrollTop = 0;
                 document.documentElement.scrollTop = 0;
             }
+            if (document.body.classList.contains('keyboard-active')) {
+                if (vpScrollRaf) cancelAnimationFrame(vpScrollRaf);
+                vpScrollRaf = requestAnimationFrame(applyKeyboardHeight);
+            }
             updateActiveModalViewport();
-        });
+        }, { passive: true });
     }
 
     if (messageInput) {
         messageInput.addEventListener('focus', () => {
+            _isMessageInputFocused = true;
             document.body.classList.add('keyboard-active');
             // Start listening to visualViewport resize ONLY while keyboard is open
             if (window.visualViewport && !vpResizeHandler) {
@@ -723,14 +773,14 @@ function initViewportHandler() {
             }
             // Immediate + staggered calls to catch Safari's slow keyboard animation (300-500ms)
             applyKeyboardHeight();
-            setTimeout(applyKeyboardHeight, 50);
-            setTimeout(applyKeyboardHeight, 150);
-            setTimeout(applyKeyboardHeight, 300);
-            setTimeout(applyKeyboardHeight, 500);
-            setTimeout(applyKeyboardHeight, 700);
+            setTimeout(applyKeyboardHeight, 60);
+            setTimeout(applyKeyboardHeight, 180);
+            setTimeout(applyKeyboardHeight, 350);
+            setTimeout(applyKeyboardHeight, 550);
         });
 
         messageInput.addEventListener('blur', () => {
+            _isMessageInputFocused = false;
             document.body.classList.remove('keyboard-active');
             // Stop listening to viewport resize — prevent false positives
             if (window.visualViewport && vpResizeHandler) {
@@ -739,7 +789,7 @@ function initViewportHandler() {
             }
             // Restore CSS 100dvh after keyboard dismisses (iOS takes ~400ms)
             setTimeout(clearKeyboardHeight, 100);
-            setTimeout(clearKeyboardHeight, 400);
+            setTimeout(clearKeyboardHeight, 380);
             setTimeout(clearKeyboardHeight, 600);
         });
     }
@@ -773,10 +823,10 @@ function initViewportHandler() {
                 window.visualViewport.addEventListener('resize', homeVpResizeHandler);
             }
             applyHomeKeyboardHeight();
-            setTimeout(applyHomeKeyboardHeight, 50);
-            setTimeout(applyHomeKeyboardHeight, 150);
-            setTimeout(applyHomeKeyboardHeight, 300);
-            setTimeout(applyHomeKeyboardHeight, 500);
+            setTimeout(applyHomeKeyboardHeight, 60);
+            setTimeout(applyHomeKeyboardHeight, 180);
+            setTimeout(applyHomeKeyboardHeight, 350);
+            setTimeout(applyHomeKeyboardHeight, 550);
         });
 
         joinRoomInput.addEventListener('blur', () => {
@@ -786,38 +836,52 @@ function initViewportHandler() {
                 homeVpResizeHandler = null;
             }
             setTimeout(clearHomeKeyboardHeight, 100);
-            setTimeout(clearHomeKeyboardHeight, 300);
+            setTimeout(clearHomeKeyboardHeight, 320);
         });
     }
 }
 
 
 // ── Modal Keyboard Handler ──
-// When any input inside a modal is focused on mobile, shrinks margins/padding
-// to ensure the card fits perfectly inside the visual viewport.
+// Uses focusin/focusout delegation so dynamically created inputs (e.g. poll options)
+// also stay cleanly inside the iOS/Android visual viewport when the keyboard opens.
 function initModalKeyboardHandler() {
     const modals = document.querySelectorAll('.modal');
-    
+    let modalVpHandler = null;
+
     modals.forEach(modal => {
-        const inputs = modal.querySelectorAll('input');
         let blurTimeout = null;
-        
-        inputs.forEach(input => {
-            input.addEventListener('focus', () => {
-                if (blurTimeout) {
-                    clearTimeout(blurTimeout);
-                    blurTimeout = null;
+
+        modal.addEventListener('focusin', (e) => {
+            const tag = e.target && e.target.tagName;
+            if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') return;
+            if (blurTimeout) {
+                clearTimeout(blurTimeout);
+                blurTimeout = null;
+            }
+            modal.classList.add('keyboard-active');
+            updateActiveModalViewport();
+            setTimeout(updateActiveModalViewport, 120);
+            setTimeout(updateActiveModalViewport, 350);
+            if (window.visualViewport && !modalVpHandler) {
+                modalVpHandler = updateActiveModalViewport;
+                window.visualViewport.addEventListener('resize', modalVpHandler);
+            }
+        });
+
+        modal.addEventListener('focusout', () => {
+            blurTimeout = setTimeout(() => {
+                const active = document.activeElement;
+                if (active && modal.contains(active) && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA')) {
+                    return;
                 }
-                modal.classList.add('keyboard-active');
+                modal.classList.remove('keyboard-active');
                 updateActiveModalViewport();
-            });
-            
-            input.addEventListener('blur', () => {
-                blurTimeout = setTimeout(() => {
-                    modal.classList.remove('keyboard-active');
-                    updateActiveModalViewport();
-                }, 100);
-            });
+                if (window.visualViewport && modalVpHandler) {
+                    window.visualViewport.removeEventListener('resize', modalVpHandler);
+                    modalVpHandler = null;
+                }
+            }, 120);
         });
     });
 }
@@ -954,6 +1018,25 @@ function downloadPhotoFile(imgSrc, customFilename) {
     const filename = customFilename || `PikTalk_Photo_${getFormattedTimestamp()}.jpg`;
 
     if (imgSrc.startsWith('data:image/')) {
+        try {
+            const parts = imgSrc.split(',');
+            const mimeMatch = parts[0].match(/:(.*?);/);
+            const mime = mimeMatch ? mimeMatch[1] : 'image/jpeg';
+            const bin = atob(parts[1]);
+            const arr = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+            const blob = new Blob([arr], { type: mime });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = filename;
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            setTimeout(() => URL.revokeObjectURL(url), 30000);
+            showDownloadToast('Photo downloaded successfully!', 'fas fa-image');
+            return;
+        } catch (e) {}
         const a = document.createElement('a');
         a.href = imgSrc;
         a.download = filename;
@@ -985,7 +1068,7 @@ function downloadPhotoFile(imgSrc, customFilename) {
                 document.body.appendChild(a);
                 a.click();
                 document.body.removeChild(a);
-                setTimeout(() => URL.revokeObjectURL(url), 1000);
+                setTimeout(() => URL.revokeObjectURL(url), 30000);
                 showDownloadToast('Photo downloaded successfully!', 'fas fa-image');
             }, 'image/jpeg', 0.95);
         } catch (e) {
@@ -1073,7 +1156,7 @@ async function downloadPhotoAsPDF(imgSrc, customFilename) {
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
-        setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 30000);
         showDownloadToast('PDF downloaded successfully!', 'fas fa-file-pdf');
     } catch (err) {
         console.error('PDF generation error:', err);
@@ -1960,7 +2043,7 @@ function setupEventListeners() {
             toggleMenu();
         });
 
-        // Close when clicking / tapping anywhere outside
+        // Close when clicking / tapping outside (delay check slightly on touch so iOS <label> file inputs never cancel)
         const handleOutsideClose = (e) => {
             if (!attachMenu.classList.contains('hidden')) {
                 const target = e.target;
@@ -1971,7 +2054,6 @@ function setupEventListeners() {
         };
 
         document.addEventListener('click', handleOutsideClose);
-        document.addEventListener('touchend', handleOutsideClose, { passive: true });
     }
     
     // AI smart replies trigger
@@ -2101,12 +2183,32 @@ function setupEventListeners() {
             e.preventDefault();
         });
 
+        let _aiTouchHandled = false;
+        let _aiStartX = 0, _aiStartY = 0, _aiMoved = false;
         aiBtn.addEventListener('touchstart', (e) => {
+            if (e.touches && e.touches.length === 1) {
+                _aiStartX = e.touches[0].clientX;
+                _aiStartY = e.touches[0].clientY;
+                _aiMoved = false;
+            }
+        }, { passive: true });
+        aiBtn.addEventListener('touchmove', (e) => {
+            if (e.touches && e.touches.length === 1) {
+                if (Math.abs(e.touches[0].clientX - _aiStartX) > 12 || Math.abs(e.touches[0].clientY - _aiStartY) > 12) {
+                    _aiMoved = true;
+                }
+            }
+        }, { passive: true });
+        aiBtn.addEventListener('touchend', (e) => {
+            if (_aiMoved) return;
             e.preventDefault();
+            _aiTouchHandled = true;
             toggleAISuggestions(e);
+            setTimeout(() => { _aiTouchHandled = false; }, 380);
         }, { passive: false });
 
         aiBtn.addEventListener('click', (e) => {
+            if (_aiTouchHandled) return;
             toggleAISuggestions(e);
         });
     }
@@ -2125,6 +2227,7 @@ function setupEventListeners() {
     // ── Image Editor Preview & Editor Logic ──
     let editorSelectedFile = null;
     let editorRotationAngle = 0;
+    let editorPreviewObjectUrl = null;
 
     const editorModal = document.getElementById('image-editor-modal');
     const editorCloseBtn = document.getElementById('image-editor-close-btn');
@@ -2147,7 +2250,24 @@ function setupEventListeners() {
         if (editorFilterSelect) editorFilterSelect.value = 'none';
         editorPreviewImg.style.transform = 'rotate(0deg)';
         editorPreviewImg.style.filter = 'none';
-        
+
+        if (editorPreviewObjectUrl) {
+            try { URL.revokeObjectURL(editorPreviewObjectUrl); } catch(e) {}
+            editorPreviewObjectUrl = null;
+        }
+
+        // Use ObjectURL on mobile/iPhone so 48MP photos don't spike RAM during preview
+        if (typeof URL !== 'undefined' && URL.createObjectURL) {
+            try {
+                editorPreviewObjectUrl = URL.createObjectURL(file);
+                editorPreviewImg.src = editorPreviewObjectUrl;
+                editorModal.style.display = 'flex';
+                editorModal.classList.add('open');
+                document.body.classList.add('modal-open');
+                return;
+            } catch(e) {}
+        }
+
         const reader = new FileReader();
         reader.onload = (e) => {
             editorPreviewImg.src = e.target.result;
@@ -2167,6 +2287,11 @@ function setupEventListeners() {
             editorModal.classList.remove('open');
         }
         document.body.classList.remove('modal-open');
+        if (editorPreviewImg) editorPreviewImg.src = '';
+        if (editorPreviewObjectUrl) {
+            try { URL.revokeObjectURL(editorPreviewObjectUrl); } catch(e) {}
+            editorPreviewObjectUrl = null;
+        }
         editorSelectedFile = null;
         [imgInput, attachGalleryInput, attachCameraInput, attachDocInput, attachAudioInput].forEach(inp => {
             if (inp) { try { inp.value = ''; } catch(e) {} }
@@ -2290,8 +2415,8 @@ function setupEventListeners() {
                         const destW = isRotated90or270 ? natH : natW;
                         const destH = isRotated90or270 ? natW : natH;
 
-                        const maxW = 1920;
-                        const maxH = 1920;
+                        const maxW = 1600;
+                        const maxH = 1600;
                         let width = destW;
                         let height = destH;
                         if (width > maxW || height > maxH) {
@@ -2335,7 +2460,7 @@ function setupEventListeners() {
                             }
                         }
 
-                        const compressedBase64 = canvas.toDataURL('image/jpeg', 0.95);
+                        const compressedBase64 = canvas.toDataURL('image/jpeg', 0.85);
                         sendPayload(compressedBase64);
                     } catch (err) {
                         console.warn('Canvas rendering failed, falling back to raw image:', err);
@@ -2373,7 +2498,7 @@ function setupEventListeners() {
             if (file.size > 50000000) { alert('Image too large (Max 50MB)'); return; }
             openImageEditor(file);
         } else {
-            if (file.size > 25000000) { alert('File too large (Max 25MB)'); return; }
+            if (file.size > 1073741824) { alert('File too large (Max 1GB)'); return; }
             sendFileAttachment(file);
         }
     };
@@ -2460,7 +2585,12 @@ function setupEventListeners() {
         }
         document.querySelectorAll('.quick-react-menu.visible').forEach(m => m.classList.remove('visible'));
         document.querySelectorAll('.emoji-bottom-sheet-overlay').forEach(m => m.remove());
-        document.querySelectorAll('.message.action-visible').forEach(m => m.classList.remove('action-visible'));
+        if (window._suppressActionCloseUntil && Date.now() < window._suppressActionCloseUntil) {
+            return;
+        }
+        if (!e.target.closest('.msg-action-bar')) {
+            document.querySelectorAll('.message.action-visible').forEach(m => m.classList.remove('action-visible'));
+        }
     }, { once: false, capture: true, passive: true });
 
     if (messagesContainer) {
@@ -2512,14 +2642,21 @@ function initVoiceMessage() {
     }
 }
 
+let _vmSelectedMimeType = '';
+
 async function _vmStartRecording() {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         alert('Microphone not supported in this browser.');
         return;
     }
+    if (typeof MediaRecorder === 'undefined') {
+        alert('Voice recording is not supported in this browser.');
+        return;
+    }
     try {
+        // Avoid forcing sampleRate:16000 — iOS Safari hardware operates at 44.1/48kHz and may reject/distort 16kHz
         _vmStream = await navigator.mediaDevices.getUserMedia({
-            audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1, sampleRate: 16000 }
+            audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
         });
     } catch (e) {
         alert('Microphone access denied. Please allow microphone access and try again.');
@@ -2529,30 +2666,50 @@ async function _vmStartRecording() {
     _vmAudioChunks  = [];
     _vmSeconds      = 0;
     _vmRecordedBlob = null;
+    _vmSelectedMimeType = '';
 
-    // Pick the best supported codec
-    const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
-        ? 'audio/webm;codecs=opus'
-        : MediaRecorder.isTypeSupported('audio/webm')
-        ? 'audio/webm'
-        : MediaRecorder.isTypeSupported('audio/ogg;codecs=opus')
-        ? 'audio/ogg;codecs=opus'
-        : '';
+    // Pick best cross-platform codec; prefer audio/mp4 on iOS Safari (iOS cannot record/play WebM reliably)
+    const isIOS = _isIOSDevice();
+    const candidates = isIOS
+        ? ['audio/mp4;codecs=mp4a.40.2', 'audio/mp4', 'audio/aac']
+        : ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4;codecs=mp4a.40.2', 'audio/mp4', 'audio/ogg;codecs=opus'];
 
-    const opts = { audioBitsPerSecond: 32000 };
-    if (mimeType) opts.mimeType = mimeType;
+    if (typeof MediaRecorder.isTypeSupported === 'function') {
+        for (const c of candidates) {
+            try {
+                if (MediaRecorder.isTypeSupported(c)) {
+                    _vmSelectedMimeType = c;
+                    break;
+                }
+            } catch (e) {}
+        }
+    }
 
     try {
-        _vmMediaRecorder = new MediaRecorder(_vmStream, opts);
+        const opts = {};
+        if (_vmSelectedMimeType) opts.mimeType = _vmSelectedMimeType;
+        if (!isIOS) opts.audioBitsPerSecond = 32000;
+        _vmMediaRecorder = Object.keys(opts).length ? new MediaRecorder(_vmStream, opts) : new MediaRecorder(_vmStream);
     } catch (e) {
-        _vmMediaRecorder = new MediaRecorder(_vmStream);
+        try {
+            _vmMediaRecorder = _vmSelectedMimeType
+                ? new MediaRecorder(_vmStream, { mimeType: _vmSelectedMimeType })
+                : new MediaRecorder(_vmStream);
+        } catch (e2) {
+            _vmMediaRecorder = new MediaRecorder(_vmStream);
+        }
     }
 
     _vmMediaRecorder.ondataavailable = (e) => {
         if (e.data && e.data.size > 0) _vmAudioChunks.push(e.data);
     };
     _vmMediaRecorder.onstop = _vmOnRecordingStop;
-    _vmMediaRecorder.start(250);
+    // On iOS Safari, calling start() without a short timeslice ensures the MP4 moov/mdat header writes cleanly
+    if (isIOS) {
+        _vmMediaRecorder.start();
+    } else {
+        _vmMediaRecorder.start(250);
+    }
 
     // Show recording bar, hide preview bar
     if (vmRecordingBar)  vmRecordingBar.classList.remove('hidden');
@@ -2583,6 +2740,9 @@ async function _vmStartRecording() {
 function _vmStartLiveWaveform(stream) {
     try {
         _vmAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        if (_vmAudioCtx.state === 'suspended') {
+            _vmAudioCtx.resume().catch(() => {});
+        }
         _vmAnalyser = _vmAudioCtx.createAnalyser();
         _vmAnalyser.fftSize = 32;
         const src = _vmAudioCtx.createMediaStreamSource(stream);
@@ -2621,10 +2781,14 @@ function _vmOnRecordingStop() {
 
     if (_vmAudioChunks.length === 0) { _vmReset(); return; }
 
-    const recordedMime = (_vmMediaRecorder && _vmMediaRecorder.mimeType) ? _vmMediaRecorder.mimeType : 'audio/webm';
+    const chunkType = (_vmAudioChunks[0] && _vmAudioChunks[0].type) ? _vmAudioChunks[0].type : '';
+    const recordedMime = (_vmMediaRecorder && _vmMediaRecorder.mimeType)
+        || _vmSelectedMimeType
+        || chunkType
+        || (_isIOSDevice() ? 'audio/mp4' : 'audio/webm');
     _vmRecordedBlob = new Blob(_vmAudioChunks, { type: recordedMime });
 
-    if (!_vmRecordedBlob || _vmRecordedBlob.size < 500) { _vmReset(); return; }
+    if (!_vmRecordedBlob || _vmRecordedBlob.size < 300) { _vmReset(); return; }
 
     // Hide recording bar, show preview bar
     if (vmRecordingBar) vmRecordingBar.classList.add('hidden');
@@ -2632,9 +2796,14 @@ function _vmOnRecordingStop() {
 
     // Load audio for preview
     const url = URL.createObjectURL(_vmRecordedBlob);
-    _vmPreviewAudio = new Audio(url);
+    _vmPreviewAudio = new Audio();
+    _vmPreviewAudio.preload = 'auto';
+    _vmPreviewAudio.setAttribute('playsinline', 'true');
+    _vmPreviewAudio.src = url;
+    try { _vmPreviewAudio.load(); } catch (e) {}
+
     _vmPreviewAudio.ontimeupdate = () => {
-        if (_vmPreviewAudio && _vmPreviewAudio.duration) {
+        if (_vmPreviewAudio && _vmPreviewAudio.duration && isFinite(_vmPreviewAudio.duration)) {
             const pct = (_vmPreviewAudio.currentTime / _vmPreviewAudio.duration) * 100;
             if (vmProgressBar) vmProgressBar.style.width = pct + '%';
             if (vmPreviewDuration) vmPreviewDuration.textContent = formatSeconds(Math.floor(_vmPreviewAudio.currentTime));
@@ -2664,9 +2833,16 @@ function _vmTogglePreview() {
         _vmPreviewPlaying = false;
         if (vmPreviewPlayBtn) vmPreviewPlayBtn.innerHTML = '<i class="fas fa-play"></i>';
     } else {
-        _vmPreviewAudio.play().catch(() => {});
+        const playPromise = _vmPreviewAudio.play();
         _vmPreviewPlaying = true;
         if (vmPreviewPlayBtn) vmPreviewPlayBtn.innerHTML = '<i class="fas fa-pause"></i>';
+        if (playPromise && typeof playPromise.catch === 'function') {
+            playPromise.catch((err) => {
+                console.warn('Voice preview play failed:', err);
+                _vmPreviewPlaying = false;
+                if (vmPreviewPlayBtn) vmPreviewPlayBtn.innerHTML = '<i class="fas fa-play"></i>';
+            });
+        }
     }
 }
 
@@ -2879,6 +3055,10 @@ class VoiceToTextEngine {
         }
         if (v2tTimer) v2tTimer.textContent = '0:00';
 
+        // CRITICAL for iPhone Safari: Start SpeechRecognition SYNCHRONOUSLY inside user gesture
+        // BEFORE any async getUserMedia call, and never hold a competing mic stream on iOS!
+        this.startSpeechRecognition();
+
         // Notify room via socket (0ms latency typing/voice indicator)
         if (socket && currentRoomID) {
             const currentName = myNickname || (localStorage.getItem('piktalk_saved_profile') ? JSON.parse(localStorage.getItem('piktalk_saved_profile')).nickname : '') || 'Someone';
@@ -2905,29 +3085,33 @@ class VoiceToTextEngine {
             }
         }, 1000);
 
-        // Start Audio Visualizer with non-destructive microphone settings
-        try {
-            if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
-                this.mediaStream = await navigator.mediaDevices.getUserMedia({
-                    audio: {
-                        echoCancellation: true,
-                        noiseSuppression: false,
-                        autoGainControl: true,
-                        channelCount: 1
-                    }
-                });
-                this.startVisualizer(this.mediaStream);
+        // On iOS, running getUserMedia alongside SpeechRecognition breaks mic capture.
+        // Use ambient wave on iOS, and live mic analyser on desktop/Android.
+        if (_isIOSDevice()) {
+            this.startVisualizer(null);
+        } else {
+            try {
+                if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+                    this.mediaStream = await navigator.mediaDevices.getUserMedia({
+                        audio: {
+                            echoCancellation: true,
+                            noiseSuppression: false,
+                            autoGainControl: true
+                        }
+                    });
+                    if (this.isRecording) this.startVisualizer(this.mediaStream);
+                }
+            } catch (e) {
+                this.startVisualizer(null);
             }
-        } catch (e) {
-            console.warn('Microphone visualizer permission notice:', e);
         }
 
-        // Start Speech Recognition
-        this.startSpeechRecognition();
-
-        setTimeout(() => {
-            if (v2tPreviewTextarea) v2tPreviewTextarea.focus();
-        }, 100);
+        // Only auto-focus preview box on desktop so iOS keyboard doesn't cover the chat while speaking
+        if (!_isMobileUA()) {
+            setTimeout(() => {
+                if (v2tPreviewTextarea) v2tPreviewTextarea.focus();
+            }, 100);
+        }
     }
 
     startSpeechRecognition() {
@@ -3241,17 +3425,26 @@ class VoiceToTextEngine {
         if (!ctx) return;
 
         try {
-            const AudioCtx = window.AudioContext || window.webkitAudioContext;
-            if (!AudioCtx) return;
-            this.audioContext = new AudioCtx();
-            const source = this.audioContext.createMediaStreamSource(stream);
-            this.analyser = this.audioContext.createAnalyser();
-            this.analyser.fftSize = 64;
-            this.analyser.smoothingTimeConstant = 0.8;
-            source.connect(this.analyser);
+            let bufferLength = 16;
+            let dataArray = new Uint8Array(bufferLength);
+            this.analyser = null;
 
-            const bufferLength = this.analyser.frequencyBinCount;
-            const dataArray = new Uint8Array(bufferLength);
+            if (stream) {
+                const AudioCtx = window.AudioContext || window.webkitAudioContext;
+                if (AudioCtx) {
+                    this.audioContext = new AudioCtx();
+                    if (this.audioContext.state === 'suspended') {
+                        this.audioContext.resume().catch(() => {});
+                    }
+                    const source = this.audioContext.createMediaStreamSource(stream);
+                    this.analyser = this.audioContext.createAnalyser();
+                    this.analyser.fftSize = 64;
+                    this.analyser.smoothingTimeConstant = 0.8;
+                    source.connect(this.analyser);
+                    bufferLength = this.analyser.frequencyBinCount;
+                    dataArray = new Uint8Array(bufferLength);
+                }
+            }
 
             const barCount = 30;
             const smoothedHeights = new Float32Array(barCount).fill(4);
@@ -3270,15 +3463,13 @@ class VoiceToTextEngine {
                     return;
                 }
 
-                this.analyser.getByteFrequencyData(dataArray);
-
-                // Calculate average audio level
-                let sum = 0;
-                for (let i = 0; i < bufferLength; i++) {
-                    sum += dataArray[i];
+                let normalizedVol = 0.25;
+                if (this.analyser) {
+                    this.analyser.getByteFrequencyData(dataArray);
+                    let sum = 0;
+                    for (let i = 0; i < bufferLength; i++) sum += dataArray[i];
+                    normalizedVol = Math.min(1, (sum / bufferLength) / 140);
                 }
-                const avgVolume = sum / bufferLength;
-                const normalizedVol = Math.min(1, avgVolume / 140);
 
                 phase += 0.07;
 
@@ -3306,25 +3497,18 @@ class VoiceToTextEngine {
                 ctx.shadowBlur = 6;
 
                 for (let i = 0; i < barCount; i++) {
-                    // Audio frequency value mapped to bar
                     const freqIdx = Math.floor(Math.abs(i - barCount / 2) / (barCount / 2) * (bufferLength - 1));
-                    const freqVal = (dataArray[freqIdx] || 0) / 255;
+                    const freqVal = this.analyser
+                        ? ((dataArray[freqIdx] || 0) / 255)
+                        : (0.25 + 0.25 * Math.sin(phase * 1.4 + i * 0.45));
 
-                    // Bell-curve weighting so center bars are naturally more expressive
                     const bell = Math.sin((i / (barCount - 1)) * Math.PI);
                     const envelope = 0.45 + 0.55 * bell;
-
-                    // Idle ambient harmonic wave (gentle pulsing wave when quiet)
                     const idleWave = Math.sin(phase + i * 0.3) * 0.5 + Math.cos(phase * 0.8 + i * 0.2) * 0.3;
                     const idleHeight = (4 + idleWave * 3) * (0.6 + 0.4 * bell);
-
-                    // Dynamic active height from microphone input
                     const activeHeight = (freqVal * 0.7 + normalizedVol * 0.3) * (height * 0.82) * envelope;
-
-                    // Target height combines idle baseline + active voice energy
                     const targetHeight = Math.max(4, Math.min(height * 0.88, idleHeight + activeHeight));
 
-                    // Smooth transition (lerp)
                     smoothedHeights[i] += (targetHeight - smoothedHeights[i]) * 0.22;
 
                     const bHeight = smoothedHeights[i];
@@ -3351,7 +3535,6 @@ class VoiceToTextEngine {
 }
 
 // ── File Attachment Send ──
-// ── File Attachment Send ──
 function _getFileIcon(mimeType, name) {
     if (!mimeType) mimeType = '';
     if (!name) name = '';
@@ -3370,7 +3553,8 @@ function _formatFileSize(bytes) {
     if (!bytes) return '0 B';
     if (bytes < 1024) return bytes + ' B';
     if (bytes < 1048576) return (bytes / 1024).toFixed(1) + ' KB';
-    return (bytes / 1048576).toFixed(1) + ' MB';
+    if (bytes < 1073741824) return (bytes / 1048576).toFixed(1) + ' MB';
+    return (bytes / 1073741824).toFixed(2) + ' GB';
 }
 
 // -- File Upload: XHR chunked, real progress, works on Render --
@@ -4794,19 +4978,36 @@ function appendMessage(data, isSentByMe) {
         actionBar.appendChild(reactBtn);
         bubbleContainer.appendChild(actionBar);
 
-    // ── Long-press for mobile ──
+    // ── Long-press for mobile (movement-guarded & won't collapse on finger release) ──
     if (data.msgId) {
         let lpTimer = null;
-        const startLP = () => {
+        let lpStartX = 0, lpStartY = 0;
+        const startLP = (e) => {
+            if (e.touches && e.touches.length === 1) {
+                lpStartX = e.touches[0].clientX;
+                lpStartY = e.touches[0].clientY;
+            }
+            if (lpTimer) clearTimeout(lpTimer);
             lpTimer = setTimeout(() => {
+                window._suppressActionCloseUntil = Date.now() + 650;
                 document.querySelectorAll('.message.action-visible').forEach(m => m.classList.remove('action-visible'));
                 msgDiv.classList.add('action-visible');
-            }, 500);
+            }, 460);
+        };
+        const moveLP = (e) => {
+            if (!lpTimer || !e.touches || e.touches.length !== 1) return;
+            const dx = Math.abs(e.touches[0].clientX - lpStartX);
+            const dy = Math.abs(e.touches[0].clientY - lpStartY);
+            if (dx > 10 || dy > 10) {
+                clearTimeout(lpTimer);
+                lpTimer = null;
+            }
         };
         const cancelLP = () => { if (lpTimer) { clearTimeout(lpTimer); lpTimer = null; } };
         msgDiv.addEventListener('touchstart', startLP, { passive: true });
-        msgDiv.addEventListener('touchend', cancelLP);
-        msgDiv.addEventListener('touchmove', cancelLP);
+        msgDiv.addEventListener('touchend', cancelLP, { passive: true });
+        msgDiv.addEventListener('touchcancel', cancelLP, { passive: true });
+        msgDiv.addEventListener('touchmove', moveLP, { passive: true });
     }
 
     // (Global menu closing listener handled in setupEventListeners)
@@ -5388,9 +5589,11 @@ function setReply({ msgId, nickname, preview }) {
 function clearReply() {
     replyingTo = null;
     if (replyBarEl) { replyBarEl.remove(); replyBarEl = null; }
-    setTimeout(() => {
-        if (messageInput && !messageInput.disabled) messageInput.focus();
-    }, 50);
+    if (_isMessageInputFocused || !_isMobileUA()) {
+        setTimeout(() => {
+            if (messageInput && !messageInput.disabled) messageInput.focus();
+        }, 50);
+    }
 }
 
 // ── Scroll to quoted message and flash it ──
@@ -5419,17 +5622,23 @@ function toggleVoiceBubble(bubbleId) {
     const dur      = document.getElementById('dur-' + bubbleId);
 
     if (!audio) {
-        audio = new Audio(src);
+        audio = new Audio();
+        audio.preload = 'auto';
+        audio.setAttribute('playsinline', 'true');
+        audio.src = src;
         _voiceAudios[bubbleId] = audio;
 
         audio.ontimeupdate = () => {
-            const pct = audio.duration ? (audio.currentTime / audio.duration) * 100 : 0;
+            const pct = (audio.duration && isFinite(audio.duration)) ? (audio.currentTime / audio.duration) * 100 : 0;
             updateWaveformProgress(bubbleId, pct);
             if (dur) dur.textContent = formatSeconds(Math.floor(audio.currentTime));
         };
         audio.onended = () => {
             if (playBtnI) playBtnI.className = 'fas fa-play';
             updateWaveformProgress(bubbleId, 0);
+        };
+        audio.onerror = () => {
+            if (playBtnI) playBtnI.className = 'fas fa-play';
         };
     }
 
@@ -5442,24 +5651,25 @@ function toggleVoiceBubble(bubbleId) {
                 if (otherI) otherI.className = 'fas fa-play';
             }
         });
-        audio.play().catch(() => {});
         if (playBtnI) playBtnI.className = 'fas fa-pause';
+        const p = audio.play();
+        if (p && typeof p.catch === 'function') {
+            p.catch((err) => {
+                console.warn('Voice playback failed:', err);
+                if (playBtnI) playBtnI.className = 'fas fa-play';
+            });
+        }
     } else {
         audio.pause();
         if (playBtnI) playBtnI.className = 'fas fa-play';
     }
-
-    // Maintain keyboard focus!
-    setTimeout(() => {
-        if (messageInput && !messageInput.disabled) messageInput.focus();
-    }, 50);
 }
 
 function seekVoiceBubble(event, bubbleId) {
     if (!_voiceData[bubbleId]) return;
     if (!_voiceAudios[bubbleId]) toggleVoiceBubble(bubbleId);
     const audio = _voiceAudios[bubbleId];
-    if (!audio || !audio.duration) return;
+    if (!audio || !audio.duration || !isFinite(audio.duration)) return;
     
     const target = event.currentTarget || event.target;
     if (!target) return;
@@ -5469,11 +5679,6 @@ function seekVoiceBubble(event, bubbleId) {
     const clientX = (event.touches && event.touches[0]) ? event.touches[0].clientX : event.clientX;
     const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
     audio.currentTime = ratio * audio.duration;
-
-    // Maintain keyboard focus!
-    setTimeout(() => {
-        if (messageInput && !messageInput.disabled) messageInput.focus();
-    }, 50);
 }
 
 function updateWaveformProgress(bubbleId, pct) {
