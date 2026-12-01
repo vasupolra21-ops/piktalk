@@ -140,17 +140,22 @@ function ensureSocketLive() {
 }
 
 // Full background wake recovery for iOS Safari & Android Chrome
+function _recoverLostCameraAfterWake() {
+    if (!faceScanActive || !faceScanVideoEl || !faceScanStream) return;
+    const tracks = faceScanStream.getVideoTracks();
+    const anyLive = tracks.some(t => t.readyState === 'live');
+    if (!anyLive) {
+        startFaceScanFlow(faceScanIsSettings, faceScanIsReScan);
+    } else if (faceScanVideoEl.paused) {
+        try { faceScanVideoEl.play().catch(() => {}); } catch(e) {}
+    }
+}
+
 document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
         ensureSocketLive();
         faceScanIsProcessing = false;
-        if (typeof faceapi !== 'undefined' && faceapi.tf && typeof faceapi.tf.setBackend === 'function') {
-            try { faceapi.tf.setBackend('webgl').catch(() => {}); } catch(e) {}
-        }
-        // If camera stream was active and lost during sleep, recover camera
-        if (faceScanActive && faceScanVideoEl && faceScanVideoEl.readyState < 2) {
-            startFaceScanFlow(faceScanIsSettings, faceScanIsReScan);
-        }
+        _recoverLostCameraAfterWake();
     }
 });
 window.addEventListener('focus', () => {
@@ -160,9 +165,7 @@ window.addEventListener('focus', () => {
 window.addEventListener('pageshow', (e) => {
     ensureSocketLive();
     faceScanIsProcessing = false;
-    if (faceScanActive && faceScanVideoEl && faceScanVideoEl.readyState < 2) {
-        startFaceScanFlow(faceScanIsSettings, faceScanIsReScan);
-    }
+    if (e && e.persisted) _recoverLostCameraAfterWake();
 });
 window.addEventListener('online', ensureSocketLive);
 
@@ -6717,7 +6720,8 @@ function computeCentroidDescriptor(samples) {
     return centroid;
 }
 
-const FACE_MODEL_URL   = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api/model';
+const FACE_MODEL_URL          = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api/model';
+const FACE_MODEL_FALLBACK_URL = 'https://unpkg.com/@vladmandic/face-api/model';
 const FACE_MATCH_DIST  = 0.33;   // calibrated euclidean distance with consensus centroid (same: 0.12-0.26, different: >=0.34)
 const RESCAN_ORIGIN_MATCH_DIST = 0.25; // strict threshold when re-scanning against the user already on screen
 const FACE_NO_FACE_MAX = 24;     // forgiving miss count (~3.5-4s) so mobile users can adjust camera angle during re-scan
@@ -6725,40 +6729,78 @@ const FACE_LIVENESS_NEEDED = 8;  // fewer frames needed = faster scan completion
 const FACE_DETECT_SIZE = 160;    // downscaled canvas size for fast detection
 const FACE_DESC_SIZE   = 224;    // higher-res input for accurate 128-dim descriptor
 
+// Safe localStorage setter that evicts stale user avatar images if mobile 5MB quota is exceeded
+function _safeLocalSet(key, value) {
+    try {
+        localStorage.setItem(key, value);
+        return true;
+    } catch (e) {
+        try {
+            // Prune cached base64 avatar pics in piktalk_users to free quota while keeping biometric descriptors
+            const raw = localStorage.getItem('piktalk_users');
+            if (raw) {
+                const list = JSON.parse(raw);
+                if (Array.isArray(list)) {
+                    list.forEach(u => { if (u) u.profilePic = null; });
+                    localStorage.setItem('piktalk_users', JSON.stringify(list));
+                }
+            }
+            localStorage.setItem(key, value);
+            return true;
+        } catch (e2) {
+            console.warn('[Storage] localStorage write skipped (quota):', key);
+            return false;
+        }
+    }
+}
+
 // ── Lazy on-demand loader for face-api.js neural network library ──
 let _faceApiScriptLoading = null;
 let _modelsWarmupPromise = null;
+function _loadScriptWithTimeout(src, timeoutMs = 8000) {
+    return new Promise((resolve) => {
+        let done = false;
+        const finish = (ok) => { if (!done) { done = true; clearTimeout(timer); resolve(ok); } };
+        const s = document.createElement('script');
+        s.src = src;
+        s.async = true;
+        const timer = setTimeout(() => finish(typeof faceapi !== 'undefined' && !!faceapi.nets), timeoutMs);
+        s.onload = () => finish(typeof faceapi !== 'undefined' && !!faceapi.nets);
+        s.onerror = () => finish(false);
+        document.head.appendChild(s);
+    });
+}
+
 async function ensureFaceApiLoaded() {
     if (typeof faceapi !== 'undefined' && faceapi.nets) return true;
     if (_faceApiScriptLoading) return _faceApiScriptLoading;
 
-    _faceApiScriptLoading = new Promise((resolve) => {
+    _faceApiScriptLoading = (async () => {
         const existing = document.querySelector('script[src*="face-api"]');
         if (existing) {
-            if (typeof faceapi !== 'undefined' && faceapi.nets) {
-                resolve(true);
-                return;
-            }
-            existing.addEventListener('load', () => resolve(true), { once: true });
-            existing.addEventListener('error', () => resolve(false), { once: true });
-            return;
+            // Wait up to 4.5s for the initial deferred script — never hang forever if it already failed silently!
+            const waited = await new Promise((resolve) => {
+                if (typeof faceapi !== 'undefined' && faceapi.nets) return resolve(true);
+                let done = false;
+                const finish = (ok) => { if (!done) { done = true; clearTimeout(t); resolve(ok); } };
+                const t = setTimeout(() => finish(typeof faceapi !== 'undefined' && !!faceapi.nets), 4500);
+                existing.addEventListener('load', () => finish(true), { once: true });
+                existing.addEventListener('error', () => finish(false), { once: true });
+            });
+            if (waited && typeof faceapi !== 'undefined' && faceapi.nets) return true;
         }
-        const s = document.createElement('script');
-        s.src = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api/dist/face-api.js';
-        s.async = true;
-        s.onload = () => resolve(true);
-        s.onerror = (err) => {
-            console.warn('[FaceID] Script load failed:', err);
-            _faceApiScriptLoading = null;
-            resolve(false);
-        };
-        document.head.appendChild(s);
-    });
+        if (await _loadScriptWithTimeout('https://cdn.jsdelivr.net/npm/@vladmandic/face-api/dist/face-api.js', 7000)) return true;
+        if (await _loadScriptWithTimeout('https://unpkg.com/@vladmandic/face-api/dist/face-api.js', 7000)) return true;
+        return typeof faceapi !== 'undefined' && !!faceapi.nets;
+    })();
 
-    return _faceApiScriptLoading;
+    const ok = await _faceApiScriptLoading;
+    if (!ok) _faceApiScriptLoading = null;
+    return ok;
 }
 
 // ── Load face-api.js neural network models on demand ──
+let _modelUseFallbackCdn = false;
 async function loadFaceModels() {
     if (faceModelsLoaded || faceModelsLoading) return;
     faceModelsLoading = true;
@@ -6772,44 +6814,50 @@ async function loadFaceModels() {
         }
     }
 
-    // Optimize WebGL settings without disabling texture cleanup (-1 leaks GPU RAM on iOS/Android across re-scans!)
+    // Balanced WebGL config: reuse textures cleanly inside frames while reclaiming above 32MB on mobile
     if (faceapi.tf && typeof faceapi.tf.env === 'function') {
         try {
             const isMobile = _isMobileUA();
             faceapi.tf.env().set('WEBGL_PACK', true);
-            faceapi.tf.env().set('WEBGL_FORCE_F16_TEXTURES', true);
             faceapi.tf.env().set('WEBGL_LAZILY_UNPACK_FLOAT_TEXTURES', true);
             faceapi.tf.env().set('WEBGL_CPU_FORWARD', false);
-            // Allow TFJS to reclaim stale GPU textures on mobile so 2nd/3rd re-scans stay fast & crash-free
-            faceapi.tf.env().set('WEBGL_DELETE_TEXTURE_THRESHOLD', isMobile ? 0 : 128 * 1024 * 1024);
+            faceapi.tf.env().set('WEBGL_DELETE_TEXTURE_THRESHOLD', isMobile ? 32 * 1024 * 1024 : 128 * 1024 * 1024);
         } catch(e) {}
     }
 
+    const baseUri = _modelUseFallbackCdn ? FACE_MODEL_FALLBACK_URL : FACE_MODEL_URL;
     try {
-        await Promise.all([
-            faceapi.nets.tinyFaceDetector.loadFromUri(FACE_MODEL_URL),
-            faceapi.nets.faceLandmark68Net.loadFromUri(FACE_MODEL_URL),
-            faceapi.nets.faceRecognitionNet.loadFromUri(FACE_MODEL_URL)
+        await Promise.race([
+            Promise.all([
+                faceapi.nets.tinyFaceDetector.loadFromUri(baseUri),
+                faceapi.nets.faceLandmark68Net.loadFromUri(baseUri),
+                faceapi.nets.faceRecognitionNet.loadFromUri(baseUri)
+            ]),
+            new Promise((_, rej) => setTimeout(() => rej(new Error('Model load timeout')), 12000))
         ]);
         faceModelsLoaded = true;
-        console.log('[FaceID] Models loaded in background ✓');
+        console.log('[FaceID] Models loaded ✓');
 
-        // Pre-warm shaders cleanly once (tracked via promise so scan loop doesn't collide)
+        // Pre-warm shaders cleanly once with a 2.5s timeout so warmup can never block detection
         if (!_modelsWarmupPromise) {
-            _modelsWarmupPromise = (async () => {
-                try {
-                    const dummy = document.createElement('canvas');
-                    dummy.width = FACE_DETECT_SIZE;
-                    dummy.height = FACE_DETECT_SIZE;
-                    const dummyOpts = new faceapi.TinyFaceDetectorOptions({ inputSize: FACE_DETECT_SIZE, scoreThreshold: 0.5 });
-                    await faceapi.detectSingleFace(dummy, dummyOpts);
-                } catch(w) {}
-            })();
+            _modelsWarmupPromise = Promise.race([
+                (async () => {
+                    try {
+                        const dummy = document.createElement('canvas');
+                        dummy.width = FACE_DETECT_SIZE;
+                        dummy.height = FACE_DETECT_SIZE;
+                        const dummyOpts = new faceapi.TinyFaceDetectorOptions({ inputSize: FACE_DETECT_SIZE, scoreThreshold: 0.5 });
+                        await faceapi.detectSingleFace(dummy, dummyOpts);
+                    } catch(w) {}
+                })(),
+                new Promise(res => setTimeout(res, 2500))
+            ]);
         }
     } catch (e) {
-        console.warn('[FaceID] Model load error, retrying in 1.2s:', e);
+        console.warn('[FaceID] Model load error, toggling CDN and retrying:', e);
+        _modelUseFallbackCdn = !_modelUseFallbackCdn;
         faceModelsLoading = false;
-        setTimeout(loadFaceModels, 1200);
+        setTimeout(loadFaceModels, 800);
         return;
     }
     faceModelsLoading = false;
@@ -6866,7 +6914,7 @@ async function detectFaceFast(video) {
     }
 }
 
-// Descriptor extractor using 224x224 cropped square canvas — avoids uploading full 640x480+ mobile video frames to GPU
+// Descriptor extractor using 224x224 cropped square canvas (falls back cleanly to 160x160 if needed)
 async function extractFaceDescriptor(video) {
     if (!faceModelsLoaded || !video || video.readyState < 2) return null;
     const vw = video.videoWidth || 0;
@@ -6878,8 +6926,9 @@ async function extractFaceDescriptor(video) {
         const opts = new faceapi.TinyFaceDetectorOptions({ inputSize: FACE_DESC_SIZE, scoreThreshold: 0.12 });
         let det = await faceapi.detectSingleFace(source, opts).withFaceLandmarks().withFaceDescriptor();
         if (!det || !det.descriptor) {
-            const fallbackOpts = new faceapi.TinyFaceDetectorOptions({ inputSize: FACE_DESC_SIZE, scoreThreshold: 0.08 });
-            det = await faceapi.detectSingleFace(source, fallbackOpts).withFaceLandmarks().withFaceDescriptor();
+            const fastSrc = getDownscaledDetectionCanvas(video, FACE_DETECT_SIZE) || source;
+            const fallbackOpts = new faceapi.TinyFaceDetectorOptions({ inputSize: FACE_DETECT_SIZE, scoreThreshold: 0.08 });
+            det = await faceapi.detectSingleFace(fastSrc, fallbackOpts).withFaceLandmarks().withFaceDescriptor();
         }
         return det || null;
     } catch (e) {
@@ -7050,7 +7099,7 @@ function saveUserInDatabase(faceUserId, descriptor, nickname, profilePic) {
     } else {
         users.push(userObj);
     }
-    localStorage.setItem('piktalk_users', JSON.stringify(users));
+    _safeLocalSet('piktalk_users', JSON.stringify(users));
 }
 
 // Save 128-dim face descriptor to database
@@ -7059,8 +7108,8 @@ function saveFaceDescriptor(descriptor) {
     if (faceUserId) {
         saveUserInDatabase(faceUserId, descriptor);
     }
-    localStorage.setItem('piktalk_face_descriptor', JSON.stringify(Array.from(descriptor)));
-    localStorage.setItem('piktalk_face_signature', JSON.stringify([1]));
+    _safeLocalSet('piktalk_face_descriptor', JSON.stringify(Array.from(descriptor)));
+    _safeLocalSet('piktalk_face_signature', JSON.stringify([1]));
 }
 
 // Load saved descriptor from database
@@ -7281,9 +7330,14 @@ function runFaceScanOverlay(ts) {
     faceScanAnimationId = requestAnimationFrame(runFaceScanOverlay);
 }
 
+let _faceScanGen = 0;
+let _scanVideoWaitStart = 0;
+let _scanModelWaitStart = 0;
+
 // ── Sequential detection & extraction loop (prevents mobile WebGL GPU thread contention) ──
-async function runFaceScanLoop() {
-    if (!faceScanActive || faceScanLivenessVerified) return;
+async function runFaceScanLoop(gen) {
+    const activeGen = (gen !== undefined) ? gen : _faceScanGen;
+    if (!faceScanActive || faceScanLivenessVerified || activeGen !== _faceScanGen) return;
     // Guard: stop if profile setup is visible (login scan only)
     if (!faceScanIsSettings && profileSetupSection && !profileSetupSection.classList.contains('hidden')) {
         stopFaceScanFlow();
@@ -7291,57 +7345,88 @@ async function runFaceScanLoop() {
     }
 
     const isMobileDevice = _isMobileUA() || window.innerWidth <= 768;
-    const loopDelay = faceScanFaceInFrame ? (isMobileDevice ? 90 : 50) : 140;
-
+    const loopDelay = faceScanFaceInFrame ? (isMobileDevice ? 80 : 50) : 130;
     const video = faceScanVideoEl;
 
-    // Wait for video to be ready
-    if (!video || video.readyState < 2) {
-        if (faceScanActive) faceScanTimerId = setTimeout(runFaceScanLoop, isMobileDevice ? 120 : 70);
+    // Wait for video stream frames (with iOS play-nudge + 6s watchdog so it never spins forever)
+    if (!video || video.readyState < 2 || !(video.videoWidth > 0)) {
+        if (!_scanVideoWaitStart) _scanVideoWaitStart = Date.now();
+        if (video && video.srcObject && video.paused) {
+            try { video.play().catch(() => {}); } catch(e) {}
+        }
+        if (Date.now() - _scanVideoWaitStart > 6000) {
+            _scanVideoWaitStart = 0;
+            const faceNotFoundEl = document.getElementById(faceScanIsSettings ? 'settings-face-not-found' : 'face-not-found');
+            stopFaceScanFlow();
+            if (faceScanStatusEl) {
+                faceScanStatusEl.className = 'face-status error';
+                faceScanStatusEl.innerHTML = '<i class="fas fa-circle-xmark"></i> Camera Slow to Respond';
+            }
+            if (faceScanDetailEl) faceScanDetailEl.textContent = 'Please tap Try Again.';
+            if (faceNotFoundEl) {
+                const msgEl = faceNotFoundEl.querySelector('.face-not-found-msg');
+                if (msgEl) msgEl.innerHTML = 'Camera took too long.<br>Please tap Try Again.';
+                faceNotFoundEl.classList.remove('hidden');
+            }
+            return;
+        }
+        if (faceScanActive && activeGen === _faceScanGen) {
+            faceScanTimerId = setTimeout(() => runFaceScanLoop(activeGen), isMobileDevice ? 110 : 70);
+        }
         return;
     }
+    _scanVideoWaitStart = 0;
 
-    // Show models-loading state if models are still initializing
+    // Show models-loading state if models are still initializing (with fallback trigger)
     if (!faceModelsLoaded) {
+        if (!_scanModelWaitStart) _scanModelWaitStart = Date.now();
         faceNoFaceCount = 0;
         loadFaceModels();
         if (faceScanStatusEl) {
             let textSpan = faceScanStatusEl.querySelector('.scan-status-text');
             if (textSpan && faceScanStatusEl.querySelector('.fa-circle-notch')) {
-                textSpan.textContent = 'Initializing AI Engine...';
+                textSpan.textContent = 'Loading AI Models...';
             } else {
-                faceScanStatusEl.innerHTML = '<i class="fas fa-circle-notch fa-spin"></i> <span class="scan-status-text">Initializing AI Engine...</span>';
+                faceScanStatusEl.innerHTML = '<i class="fas fa-circle-notch fa-spin"></i> <span class="scan-status-text">Loading AI Models...</span>';
             }
         }
-        if (faceScanDetailEl) faceScanDetailEl.textContent = 'Preparing face recognition...';
-        if (faceScanActive)   faceScanTimerId = setTimeout(runFaceScanLoop, isMobileDevice ? 140 : 80);
+        if (faceScanDetailEl) {
+            faceScanDetailEl.textContent = (Date.now() - _scanModelWaitStart > 6000)
+                ? 'Still downloading AI models on mobile network...'
+                : 'Preparing face recognition...';
+        }
+        if (faceScanActive && activeGen === _faceScanGen) {
+            faceScanTimerId = setTimeout(() => runFaceScanLoop(activeGen), isMobileDevice ? 150 : 90);
+        }
         return;
     }
+    _scanModelWaitStart = 0;
 
     // Wait cleanly for any one-time shader warmup to finish before running inference
     if (_modelsWarmupPromise) {
         try { await _modelsWarmupPromise; } catch(e) {}
     }
+    if (!faceScanActive || faceScanLivenessVerified || activeGen !== _faceScanGen) return;
 
     // Prevent overlapping async frames
     if (faceScanIsProcessing) {
-        if (faceScanActive) faceScanTimerId = setTimeout(runFaceScanLoop, 40);
+        if (faceScanActive && activeGen === _faceScanGen) {
+            faceScanTimerId = setTimeout(() => runFaceScanLoop(activeGen), 40);
+        }
         return;
     }
 
     faceScanIsProcessing = true;
     const faceNotFoundEl = document.getElementById(faceScanIsSettings ? 'settings-face-not-found' : 'face-not-found');
+    const neededSamples = isMobileDevice ? 1 : 2;
 
     try {
-        // Sequential pipeline:
-        // If we already detected a face and still need descriptor samples (< 2), run extractFaceDescriptor
-        // directly (it detects + extracts landmarks + 128-dim descriptor in one pass — zero parallel GPU contention!).
         let hasFace = false;
-        if (faceScanFaceInFrame && _descriptorSamples.length < 2) {
+        if (faceScanFaceInFrame && _descriptorSamples.length < neededSamples) {
             _descriptorExtracting = true;
             const fullDet = await extractFaceDescriptor(video);
             _descriptorExtracting = false;
-            if (!faceScanActive || faceScanLivenessVerified) return;
+            if (!faceScanActive || faceScanLivenessVerified || activeGen !== _faceScanGen) return;
 
             if (fullDet && fullDet.descriptor) {
                 hasFace = true;
@@ -7351,9 +7436,8 @@ async function runFaceScanLoop() {
                 hasFace = true;
             }
         } else {
-            // Fast 160x160 check before face lock (or after 2 samples are already captured)
             const detection = await detectFaceFast(video);
-            if (!faceScanActive || faceScanLivenessVerified) return;
+            if (!faceScanActive || faceScanLivenessVerified || activeGen !== _faceScanGen) return;
             hasFace = !!detection;
         }
 
@@ -7380,7 +7464,7 @@ async function runFaceScanLoop() {
         if (faceNotFoundEl) faceNotFoundEl.classList.add('hidden');
         if (faceScanDetailEl) faceScanDetailEl.textContent = "Hold steady...";
 
-        // If progress reached 100% right as descriptor completed, let overlay finish cleanly
+        // If progress reached 100% right as descriptor completed, trigger completion cleanly
         if (faceScanLivenessDisplayProgress >= 100 && !faceScanLivenessVerified && faceCapturedDescriptor) {
             faceScanLivenessVerified = true;
             _onFaceScanComplete();
@@ -7391,156 +7475,156 @@ async function runFaceScanLoop() {
     } finally {
         _descriptorExtracting = false;
         faceScanIsProcessing = false;
-        if (faceScanActive && !faceScanLivenessVerified) {
-            faceScanTimerId = setTimeout(runFaceScanLoop, loopDelay);
+        if (faceScanActive && !faceScanLivenessVerified && activeGen === _faceScanGen) {
+            faceScanTimerId = setTimeout(() => runFaceScanLoop(activeGen), loopDelay);
         }
     }
 }
 
-// Called when liveness + face verification is complete
+// Called when liveness + face verification is complete (bulletproof against localStorage/network errors)
 async function _onFaceScanComplete() {
     const descriptor = faceCapturedDescriptor;
 
-    if (faceScanIsSettings) {
-        // Settings re-registration: capture latest face photo
-        saveBiometrics(null, faceScanVideoEl);
-        if (descriptor) saveFaceDescriptor(descriptor);
-        // Also push updated descriptor and latest photo to server for cross-device sync
-        const faceId = localStorage.getItem('piktalk_face_userid');
-        if (faceId && descriptor) {
-            const nickname = localStorage.getItem('piktalk_face_nickname') || '';
-            _syncFaceToServer(faceId, descriptor, nickname, myProfilePic || null);
-        }
-        handleScanSuccess('Face ID registered successfully!');
-        _reScanOriginUserId = null;
-        return;
-    }
-
-    // ── Step 1: Check local device database first (fast) ──
-    const localMatch = findMatchingUser(descriptor, {
-        isReScan: faceScanIsReScan,
-        originUserId: _reScanOriginUserId
-    });
-    if (localMatch) {
-        console.log(`[FaceID] Local match found: "${localMatch.nickname}" (ID: ${localMatch.faceUserId})`);
-        localStorage.setItem('piktalk_face_userid', localMatch.faceUserId);
-        myUserId = localMatch.faceUserId;
-        sessionStorage.setItem('piktalk_userId', localMatch.faceUserId);
-
-        // Always capture latest live face snapshot immediately from camera (without mutating biometric template)
-        saveBiometrics(null, faceScanVideoEl);
-
-        if (localMatch.nickname) {
-            localStorage.setItem('piktalk_face_nickname', localMatch.nickname);
-            const profKey = `piktalk_profile_${localMatch.faceUserId}`;
-            const prof = JSON.parse(localStorage.getItem(profKey) || '{}');
-            prof.nickname = localMatch.nickname;
-            prof.profilePic = myProfilePic || localMatch.profilePic || null;
-            localStorage.setItem(profKey, JSON.stringify(prof));
-        } else {
-            localStorage.removeItem('piktalk_face_nickname');
+    try {
+        if (faceScanIsSettings) {
+            saveBiometrics(null, faceScanVideoEl);
+            if (descriptor) saveFaceDescriptor(descriptor);
+            const faceId = localStorage.getItem('piktalk_face_userid');
+            if (faceId && descriptor) {
+                const nickname = localStorage.getItem('piktalk_face_nickname') || '';
+                _syncFaceToServer(faceId, descriptor, nickname, myProfilePic || null);
+            }
+            handleScanSuccess('Face ID registered successfully!');
+            _reScanOriginUserId = null;
+            return;
         }
 
-        // Only adapt/blend if ultra close (< 0.20) to strictly prevent template drift/poisoning
-        if (descriptor) {
-            try {
-                const oldDesc = localMatch.descriptor ? new Float32Array(localMatch.descriptor) : null;
-                const matchDist = (oldDesc && oldDesc.length === 128) ? faceapi.euclideanDistance(oldDesc, descriptor) : 0;
-                if (oldDesc && oldDesc.length === 128 && matchDist < 0.20) {
-                    let blended = new Float32Array(128);
-                    for (let i = 0; i < 128; i++) blended[i] = oldDesc[i] * 0.95 + descriptor[i] * 0.05;
-                    localStorage.setItem('piktalk_face_descriptor', JSON.stringify(Array.from(blended)));
-                    saveUserInDatabase(localMatch.faceUserId, blended, localMatch.nickname, myProfilePic || localMatch.profilePic || null);
-                    _syncFaceToServer(localMatch.faceUserId, blended, localMatch.nickname || '', myProfilePic || localMatch.profilePic || null);
-                } else {
-                    // Update latest snapshot without mutating the master biometric template
+        // ── Step 1: Check local device database first (fast) ──
+        const localMatch = findMatchingUser(descriptor, {
+            isReScan: faceScanIsReScan,
+            originUserId: _reScanOriginUserId
+        });
+        if (localMatch) {
+            console.log(`[FaceID] Local match found: "${localMatch.nickname}" (ID: ${localMatch.faceUserId})`);
+            _safeLocalSet('piktalk_face_userid', localMatch.faceUserId);
+            myUserId = localMatch.faceUserId;
+            try { sessionStorage.setItem('piktalk_userId', localMatch.faceUserId); } catch(e) {}
+
+            saveBiometrics(null, faceScanVideoEl);
+
+            if (localMatch.nickname) {
+                _safeLocalSet('piktalk_face_nickname', localMatch.nickname);
+                const profKey = `piktalk_profile_${localMatch.faceUserId}`;
+                let prof = {};
+                try { prof = JSON.parse(localStorage.getItem(profKey) || '{}'); } catch(e) {}
+                prof.nickname = localMatch.nickname;
+                prof.profilePic = myProfilePic || localMatch.profilePic || null;
+                _safeLocalSet(profKey, JSON.stringify(prof));
+            } else {
+                localStorage.removeItem('piktalk_face_nickname');
+            }
+
+            if (descriptor) {
+                try {
+                    const oldDesc = localMatch.descriptor ? new Float32Array(localMatch.descriptor) : null;
+                    const matchDist = (oldDesc && oldDesc.length === 128) ? faceapi.euclideanDistance(oldDesc, descriptor) : 0;
+                    if (oldDesc && oldDesc.length === 128 && matchDist < 0.20) {
+                        let blended = new Float32Array(128);
+                        for (let i = 0; i < 128; i++) blended[i] = oldDesc[i] * 0.95 + descriptor[i] * 0.05;
+                        _safeLocalSet('piktalk_face_descriptor', JSON.stringify(Array.from(blended)));
+                        saveUserInDatabase(localMatch.faceUserId, blended, localMatch.nickname, myProfilePic || localMatch.profilePic || null);
+                        _syncFaceToServer(localMatch.faceUserId, blended, localMatch.nickname || '', myProfilePic || localMatch.profilePic || null);
+                    } else {
+                        saveUserInDatabase(localMatch.faceUserId, null, localMatch.nickname, myProfilePic || localMatch.profilePic || null);
+                    }
+                } catch(e) {
                     saveUserInDatabase(localMatch.faceUserId, null, localMatch.nickname, myProfilePic || localMatch.profilePic || null);
                 }
-            } catch(e) {
-                saveUserInDatabase(localMatch.faceUserId, null, localMatch.nickname, myProfilePic || localMatch.profilePic || null);
             }
+
+            handleScanSuccess('Access Granted!');
+            _reScanOriginUserId = null;
+            return;
         }
 
-        handleScanSuccess('Access Granted!');
-        _reScanOriginUserId = null;
-        return;
-    }
+        // ── Step 2: No local match → query server for cross-device match (bounded 3s timeout) ──
+        if (descriptor && navigator.onLine !== false) {
+            if (faceScanStatusEl) {
+                faceScanStatusEl.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Checking identity...';
+            }
 
-    // ── Step 2: No local match → query server for cross-device match (bounded timeout so mobile never hangs) ──
-    if (descriptor && navigator.onLine !== false) {
-        if (faceScanStatusEl) {
-            faceScanStatusEl.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Checking identity...';
-        }
+            try {
+                const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+                const abortTimer = ctrl ? setTimeout(() => ctrl.abort(), 3000) : null;
+                const resp = await fetch('/api/face/match', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    signal: ctrl ? ctrl.signal : undefined,
+                    body: JSON.stringify({
+                        descriptor: Array.from(descriptor),
+                        isReScan: faceScanIsReScan,
+                        originUserId: _reScanOriginUserId
+                    })
+                });
+                if (abortTimer) clearTimeout(abortTimer);
+                if (resp.ok) {
+                    const data = await resp.json();
+                    if (data.matched && data.nickname && data.nickname.trim()) {
+                        console.log('[FaceID] Cross-device match found! User:', data.faceUserId, 'dist:', data.distance);
+                        _safeLocalSet('piktalk_face_userid', data.faceUserId);
+                        myUserId = data.faceUserId;
+                        try { sessionStorage.setItem('piktalk_userId', data.faceUserId); } catch(e) {}
 
-        try {
-            const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
-            const abortTimer = ctrl ? setTimeout(() => ctrl.abort(), 3000) : null;
-            const resp = await fetch('/api/face/match', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                signal: ctrl ? ctrl.signal : undefined,
-                body: JSON.stringify({
-                    descriptor: Array.from(descriptor),
-                    isReScan: faceScanIsReScan,
-                    originUserId: _reScanOriginUserId
-                })
-            });
-            if (abortTimer) clearTimeout(abortTimer);
-            if (resp.ok) {
-                const data = await resp.json();
-                if (data.matched && data.nickname && data.nickname.trim()) {
-                    console.log('[FaceID] Cross-device match found! User:', data.faceUserId, 'dist:', data.distance);
-                    localStorage.setItem('piktalk_face_userid', data.faceUserId);
-                    myUserId = data.faceUserId;
-                    sessionStorage.setItem('piktalk_userId', data.faceUserId);
+                        saveBiometrics(null, faceScanVideoEl);
 
-                    saveBiometrics(null, faceScanVideoEl);
+                        if (data.nickname) {
+                            _safeLocalSet('piktalk_face_nickname', data.nickname);
+                        } else {
+                            localStorage.removeItem('piktalk_face_nickname');
+                        }
 
-                    if (data.nickname) {
-                        localStorage.setItem('piktalk_face_nickname', data.nickname);
-                    } else {
-                        localStorage.removeItem('piktalk_face_nickname');
+                        const profKey = `piktalk_profile_${data.faceUserId}`;
+                        _safeLocalSet(profKey, JSON.stringify({ nickname: data.nickname || '', profilePic: myProfilePic || data.profilePic || null }));
+
+                        saveUserInDatabase(data.faceUserId, descriptor, data.nickname || '', myProfilePic || data.profilePic || null);
+                        _safeLocalSet('piktalk_face_descriptor', JSON.stringify(Array.from(descriptor)));
+                        _syncFaceToServer(data.faceUserId, descriptor, data.nickname || '', myProfilePic || data.profilePic || null);
+
+                        handleScanSuccess('Welcome back!');
+                        _reScanOriginUserId = null;
+                        return;
                     }
-                    
-                    const profKey = `piktalk_profile_${data.faceUserId}`;
-                    localStorage.setItem(profKey, JSON.stringify({ nickname: data.nickname || '', profilePic: myProfilePic || data.profilePic || null }));
-
-                    saveUserInDatabase(data.faceUserId, descriptor, data.nickname || '', myProfilePic || data.profilePic || null);
-                    localStorage.setItem('piktalk_face_descriptor', JSON.stringify(Array.from(descriptor)));
-                    _syncFaceToServer(data.faceUserId, descriptor, data.nickname || '', myProfilePic || data.profilePic || null);
-
-                    handleScanSuccess('Welcome back!');
-                    _reScanOriginUserId = null;
-                    return;
                 }
+            } catch(e) {
+                console.warn('[FaceID] Server match skipped/timed out, continuing as new user:', e);
             }
-        } catch(e) {
-            console.warn('[FaceID] Server match skipped/timed out, continuing as new user:', e);
         }
+
+        // ── Step 3: Truly new user — create profile ──
+        console.log('[FaceID] No match found. Registering as new person.');
+        const newFaceUserId = 'u-face-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+        _safeLocalSet('piktalk_face_userid', newFaceUserId);
+        myUserId = newFaceUserId;
+        try { sessionStorage.setItem('piktalk_userId', newFaceUserId); } catch(e) {}
+        localStorage.removeItem('piktalk_face_nickname');
+
+        const newProfKey = `piktalk_profile_${newFaceUserId}`;
+        _safeLocalSet(newProfKey, JSON.stringify({ nickname: '', profilePic: null }));
+
+        saveBiometrics(null, faceScanVideoEl);
+
+        if (descriptor) {
+            _safeLocalSet('piktalk_face_descriptor', JSON.stringify(Array.from(descriptor)));
+            saveUserInDatabase(newFaceUserId, descriptor, '', myProfilePic || null);
+            _syncFaceToServer(newFaceUserId, descriptor, '', myProfilePic || null);
+        }
+        handleScanSuccess('Biometrics Registered!');
+        _reScanOriginUserId = null;
+    } catch (fatalErr) {
+        console.error('[FaceID] Scan completion recovery:', fatalErr);
+        _reScanOriginUserId = null;
+        handleScanSuccess('Biometrics Registered!');
     }
-
-    // ── Step 3: Truly new user — create profile ──
-    console.log('[FaceID] No match found. Registering as new person.');
-    const newFaceUserId = 'u-face-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
-    localStorage.setItem('piktalk_face_userid', newFaceUserId);
-    myUserId = newFaceUserId;
-    sessionStorage.setItem('piktalk_userId', newFaceUserId);
-    localStorage.removeItem('piktalk_face_nickname');
-
-    const newProfKey = `piktalk_profile_${newFaceUserId}`;
-    localStorage.setItem(newProfKey, JSON.stringify({ nickname: '', profilePic: null }));
-
-    // Capture latest face snapshot from camera (without mutating biometric template)
-    saveBiometrics(null, faceScanVideoEl);
-
-    if (descriptor) {
-        localStorage.setItem('piktalk_face_descriptor', JSON.stringify(Array.from(descriptor)));
-        saveUserInDatabase(newFaceUserId, descriptor, '', myProfilePic || null);
-    }
-    // Push to server so this face can be recognized on any other device
-    if (descriptor) _syncFaceToServer(newFaceUserId, descriptor, '', myProfilePic || null);
-    handleScanSuccess('Biometrics Registered!');
-    _reScanOriginUserId = null;
 }
 
 // Push a face descriptor + metadata to the server face registry
@@ -7619,9 +7703,10 @@ function saveBiometrics(signature, video) {
             if (avatarPreviewIcon) avatarPreviewIcon.classList.add('hidden');
             
             // Update local profile storage
-            const currentProfile = JSON.parse(localStorage.getItem(_profileKey()) || '{}');
+            let currentProfile = {};
+            try { currentProfile = JSON.parse(localStorage.getItem(_profileKey()) || '{}'); } catch(e) {}
             currentProfile.profilePic = avatarDataURL;
-            localStorage.setItem(_profileKey(), JSON.stringify(currentProfile));
+            _safeLocalSet(_profileKey(), JSON.stringify(currentProfile));
 
             // Also update in registered users database (ONLY update profilePic, NEVER contaminate descriptor!)
             const faceUserId = localStorage.getItem('piktalk_face_userid');
@@ -7664,8 +7749,11 @@ function enforceCameraZoom(stream) {
 
 // Open camera stream and kick off scan loops
 function startFaceScanFlow(isSettings = false, isReScan = false) {
+    const hadActiveStream = !!faceScanStream;
     stopFaceScanFlow();
+    const myGen = ++_faceScanGen;
     loadFaceModels();
+
     faceScanIsSettings = isSettings;
     faceScanIsReScan   = isReScan;
     faceScanActive     = true;
@@ -7683,6 +7771,8 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
     _descriptorExtracting  = false;
     _lastOverlayTick       = 0;
     _lastOverlayPct        = -1;
+    _scanVideoWaitStart    = 0;
+    _scanModelWaitStart    = 0;
 
     if (isSettings) {
         faceScanVideoEl  = settingsVideo;
@@ -7701,11 +7791,10 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
         // into the new scan and show the wrong person's nickname.
         localStorage.removeItem('piktalk_face_userid');
         localStorage.removeItem('piktalk_face_nickname');
-        sessionStorage.removeItem('piktalk_userId');
+        try { sessionStorage.removeItem('piktalk_userId'); } catch(e) {}
         myUserId = '';
         myNickname = '';
         myProfilePic = null;
-        // Clear nickname input so each new person types their own name
         if (nicknameInput) {
             nicknameInput.value = '';
             nicknameInput.placeholder = 'Enter Nickname...';
@@ -7729,9 +7818,9 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
     if (faceNotFoundEl) faceNotFoundEl.classList.add('hidden');
 
     if (faceScanVideoEl) {
-        faceScanVideoEl.style.display = '';
-        faceScanVideoEl.style.visibility = '';
-        faceScanVideoEl.style.opacity = '';
+        faceScanVideoEl.style.display = 'block';
+        faceScanVideoEl.style.visibility = 'visible';
+        faceScanVideoEl.style.opacity = '1';
         faceScanVideoEl.classList.remove('ready');
     }
 
@@ -7743,22 +7832,40 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
         return;
     }
 
-    // Portrait-friendly square constraint on mobile avoids camera sensor mode-switching delay
     const isMob = _isMobileUA();
     const videoConstraints = isMob
         ? { facingMode: 'user', width: { ideal: 480 }, height: { ideal: 480 } }
         : { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } };
 
-    const getCamStream = () => navigator.mediaDevices.getUserMedia({ video: videoConstraints })
-        .catch(() => new Promise(res => setTimeout(res, 100)).then(() => navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' } })))
-        .catch(() => navigator.mediaDevices.getUserMedia({ video: true }));
+    const acquireStream = async () => {
+        // If we just stopped a live stream in the same tick, give mobile camera hardware 70ms to release
+        if (hadActiveStream) await new Promise(res => setTimeout(res, 70));
+        if (!faceScanActive || myGen !== _faceScanGen) return null;
 
-    getCamStream()
+        const withTimeout = (promise, ms) => Promise.race([
+            promise,
+            new Promise((_, rej) => setTimeout(() => rej(new Error('Camera timeout')), ms))
+        ]);
+
+        try {
+            return await withTimeout(navigator.mediaDevices.getUserMedia({ video: videoConstraints }), 4500);
+        } catch (e1) {
+            if (!faceScanActive || myGen !== _faceScanGen) return null;
+            try {
+                return await withTimeout(navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' } }), 3500);
+            } catch (e2) {
+                if (!faceScanActive || myGen !== _faceScanGen) return null;
+                return await withTimeout(navigator.mediaDevices.getUserMedia({ video: true }), 3500);
+            }
+        }
+    };
+
+    acquireStream()
         .then(stream => {
-            if (!faceScanActive) {
-                try {
-                    stream.getTracks().forEach(t => { try { t.stop(); } catch(e) {} });
-                } catch(e) {}
+            if (!stream || !faceScanActive || myGen !== _faceScanGen) {
+                if (stream) {
+                    try { stream.getTracks().forEach(t => { try { t.stop(); } catch(e) {} }); } catch(e) {}
+                }
                 return;
             }
             faceScanStream = stream;
@@ -7768,6 +7875,7 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
                 faceScanVideoEl.muted = true;
                 faceScanVideoEl.defaultMuted = true;
                 faceScanVideoEl.playsInline = true;
+                faceScanVideoEl.setAttribute('muted', '');
                 faceScanVideoEl.setAttribute('playsinline', 'true');
                 faceScanVideoEl.setAttribute('webkit-playsinline', 'true');
                 faceScanVideoEl.setAttribute('autoplay', '');
@@ -7778,10 +7886,14 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
                 faceScanVideoEl.classList.add('ready');
 
                 faceScanVideoEl.onloadedmetadata = () => {
+                    if (myGen !== _faceScanGen) return;
                     enforceCameraZoom(stream);
                     if (faceScanVideoEl) {
                         faceScanVideoEl.style.transform = 'scaleX(-1)';
                         faceScanVideoEl.style.webkitTransform = 'scaleX(-1)';
+                    }
+                    if (faceScanVideoEl && faceScanVideoEl.paused) {
+                        try { faceScanVideoEl.play().catch(() => {}); } catch(e) {}
                     }
                 };
 
@@ -7792,18 +7904,17 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
 
                 let loopsStarted = false;
                 const startLoops = () => {
-                    if (loopsStarted || !faceScanActive) return;
+                    if (loopsStarted || !faceScanActive || myGen !== _faceScanGen) return;
                     loopsStarted = true;
                     if (faceScanVideoEl) {
                         faceScanVideoEl.style.opacity = '1';
                         faceScanVideoEl.classList.add('ready');
                     }
 
-                    // Snappy camera settle buffer
-                    const WARMUP_MS = (faceScanIsReScan || faceScanIsSettings) ? 80 : 50;
+                    const WARMUP_MS = (faceScanIsReScan || faceScanIsSettings) ? 60 : 40;
                     if (faceScanTimerId) clearTimeout(faceScanTimerId);
                     faceScanTimerId = setTimeout(() => {
-                        if (!faceScanActive) return;
+                        if (!faceScanActive || myGen !== _faceScanGen) return;
                         if (faceScanStatusEl) {
                             faceScanStatusEl.className = 'face-status';
                             let textSpan = faceScanStatusEl.querySelector('.scan-status-text');
@@ -7815,19 +7926,22 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
                         }
                         if (faceScanDetailEl && !faceScanIsSettings) faceScanDetailEl.textContent = 'Hold steady...';
                         if (faceScanTimerId) clearTimeout(faceScanTimerId);
-                        faceScanTimerId = setTimeout(runFaceScanLoop, 15);
+                        faceScanTimerId = setTimeout(() => runFaceScanLoop(myGen), 15);
                     }, WARMUP_MS);
 
-                    // Start overlay animation immediately
                     if (faceScanAnimationId) cancelAnimationFrame(faceScanAnimationId);
                     _lastOverlayTick = performance.now();
                     faceScanAnimationId = requestAnimationFrame(runFaceScanOverlay);
                 };
 
-                faceScanVideoEl.addEventListener('playing', startLoops, { once: true });
-                faceScanVideoEl.addEventListener('loadeddata', startLoops, { once: true });
+                if (faceScanVideoEl.readyState >= 2) {
+                    startLoops();
+                } else {
+                    faceScanVideoEl.addEventListener('playing', startLoops, { once: true });
+                    faceScanVideoEl.addEventListener('loadeddata', startLoops, { once: true });
+                    faceScanVideoEl.addEventListener('canplay', startLoops, { once: true });
+                }
 
-                // Trigger play immediately and start detection loops
                 const playPromise = faceScanVideoEl.play();
                 if (playPromise !== undefined) {
                     playPromise.then(startLoops).catch(err => {
@@ -7837,26 +7951,39 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
                 } else {
                     startLoops();
                 }
+                // Guaranteed safety kickstart if browser omits media event after srcObject swap
+                setTimeout(startLoops, 400);
             }
         })
         .catch(err => {
-            console.error('Webcam blocked:', err);
+            if (!faceScanActive || myGen !== _faceScanGen) return;
+            console.error('Webcam blocked/timed out:', err);
+            stopFaceScanFlow();
             if (faceScanStatusEl) {
                 faceScanStatusEl.className = 'face-status error';
-                faceScanStatusEl.innerHTML = '<i class="fas fa-exclamation-triangle"></i> Camera Blocked';
+                faceScanStatusEl.innerHTML = '<i class="fas fa-exclamation-triangle"></i> Camera Busy or Blocked';
             }
             if (faceScanDetailEl) {
-                faceScanDetailEl.textContent = 'Please allow camera permissions to scan your face.';
+                faceScanDetailEl.textContent = 'Please allow camera access and tap Try Again.';
+            }
+            const errOverlay = document.getElementById(faceScanIsSettings ? 'settings-face-not-found' : 'face-not-found');
+            if (errOverlay) {
+                const msgEl = errOverlay.querySelector('.face-not-found-msg');
+                if (msgEl) msgEl.innerHTML = 'Camera could not start.<br>Please allow camera access and try again.';
+                errOverlay.classList.remove('hidden');
             }
         });
 }
 
 function stopFaceScanFlow() {
+    _faceScanGen++;
     faceScanActive = false;
     _descriptorExtracting = false;
     faceScanIsProcessing = false;
     _lastOverlayTick = 0;
     _lastOverlayPct = -1;
+    _scanVideoWaitStart = 0;
+    _scanModelWaitStart = 0;
     if (_zoomLockInterval) { clearInterval(_zoomLockInterval); _zoomLockInterval = null; }
     if (faceScanTimerId) { clearTimeout(faceScanTimerId); faceScanTimerId = null; }
     if (faceScanAnimationId) { cancelAnimationFrame(faceScanAnimationId); faceScanAnimationId = null; }
@@ -7868,7 +7995,7 @@ function stopFaceScanFlow() {
     }
     if (faceScanVideoEl) {
         faceScanVideoEl.onloadedmetadata = null;
-        try { faceScanVideoEl.pause(); } catch(e) {}
+        // NOTE: Do NOT call .pause() on iOS Safari — keep element autoplay-eligible for seamless re-scan!
         faceScanVideoEl.classList.remove('ready');
         try { faceScanVideoEl.srcObject = null; } catch(e) {}
     }
@@ -8329,10 +8456,8 @@ function startSettingsFaceRegistration() {
     if (settingsNicknameInput) settingsNicknameInput.value = '';
     if (settingsScanStatus) settingsScanStatus.style.color = '';
 
-    // Small delay to allow the container to render before camera starts
-    setTimeout(() => {
-        startFaceScanFlow(true); // true = registering from Settings
-    }, 150);
+    // Invoke synchronously inside user tap gesture so mobile Safari/Chrome grants camera & autoplay cleanly
+    startFaceScanFlow(true, false);
 }
 
 function saveSettingsNickname() {
