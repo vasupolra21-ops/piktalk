@@ -2491,12 +2491,6 @@ body.light-mode .waveform-bar {
         will-change: auto !important;
     }
 
-    /* Mobile normal-angle front camera framing inside circular scanner */
-    .circular-scanner video {
-        transform: scaleX(-1) scale(1.32) !important;
-        -webkit-transform: scaleX(-1) scale(1.32) !important;
-    }
-
     /* Mobile performance & GPU acceleration */
     .glass-card,
     .modal-content,
@@ -4549,8 +4543,15 @@ body.light-mode .reply-quote:hover { background: rgba(0, 0, 0, 0.08); }
 }
 
 .circular-scanner video.mobile-normal-angle {
-    transform: scaleX(-1) scale(1.32) !important;
-    -webkit-transform: scaleX(-1) scale(1.32) !important;
+    transform: scaleX(-1) scale(1.34) !important;
+    -webkit-transform: scaleX(-1) scale(1.34) !important;
+}
+
+@media (max-width: 768px) {
+    .circular-scanner video {
+        transform: scaleX(-1) scale(1.34) !important;
+        -webkit-transform: scaleX(-1) scale(1.34) !important;
+    }
 }
 
 .circular-scanner video.ready {

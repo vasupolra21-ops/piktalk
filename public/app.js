@@ -6920,7 +6920,7 @@ function _ensureCanvas2d(isRoi, targetSize) {
     return { canvas: _downscaleCanvas, ctx: _downscaleCtx };
 }
 
-const MOBILE_NORMAL_CAM_ZOOM = 1.32; // user-friendly normal selfie angle (removes wide room FOV cleanly)
+const MOBILE_NORMAL_CAM_ZOOM = 1.34; // locked single user-friendly normal selfie angle on mobile
 
 // Fit camera frame (normal-cropped on mobile, full frame on PC/fallback) cleanly inside targetSize x targetSize
 function getLetterboxedDetectionCanvas(video, targetSize = FACE_DETECT_SIZE, cropFactorOverride = null) {
@@ -7964,46 +7964,8 @@ function saveBiometrics(signature, video) {
 let _zoomLockInterval = null;
 
 function enforceCameraZoom(stream) {
-    if (!stream) return Promise.resolve(false);
-    const track = stream.getVideoTracks()[0];
-    if (!track) return Promise.resolve(false);
-
-    let zoomAdjusted = false;
-    const applyZoomConstraint = () => {
-        try {
-            if (track && track.readyState === 'live' && track.getCapabilities && track.applyConstraints) {
-                const caps = track.getCapabilities();
-                if (caps && caps.zoom) {
-                    const settings = (track.getSettings && track.getSettings()) || {};
-                    const curZoom = (typeof settings.zoom === 'number') ? settings.zoom : null;
-                    const minZ = (typeof caps.zoom.min === 'number') ? caps.zoom.min : 1;
-                    const maxZ = (typeof caps.zoom.max === 'number') ? caps.zoom.max : 1;
-                    const normalZoom = Math.min(maxZ, Math.max(minZ, 1.0));
-                    // Only adjust if camera actually opened below normal 1.0x wide-angle threshold
-                    if ((curZoom !== null && curZoom < 0.98) || (curZoom === null && minZ < 0.98)) {
-                        zoomAdjusted = true;
-                        return track.applyConstraints({ advanced: [{ zoom: normalZoom }] })
-                            .then(() => true)
-                            .catch(() => true);
-                    }
-                }
-            }
-        } catch(e) {}
-        return Promise.resolve(zoomAdjusted);
-    };
-
-    try {
-        track.onunmute = () => {
-            try {
-                const settings = (track.getSettings && track.getSettings()) || {};
-                if (typeof settings.zoom === 'number' && settings.zoom < 0.98) {
-                    applyZoomConstraint();
-                }
-            } catch(e) {}
-        };
-    } catch(e) {}
-
-    return applyZoomConstraint();
+    // Keep camera hardware completely untouched after open so the FOV stays 100% locked in one angle with zero jump
+    return Promise.resolve(false);
 }
 
 // Open camera stream and kick off scan loops
@@ -8073,9 +8035,9 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
         return;
     }
 
-    // Dispatch camera open IMMEDIATELY before any UI DOM churn or AI model loading
+    // Dispatch camera open IMMEDIATELY before any UI DOM churn or AI model loading (no dynamic zoom mutation)
     const videoConstraints = isMob
-        ? { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 }, zoom: { ideal: 1.0 } }
+        ? { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }
         : { width: { ideal: 640 }, height: { ideal: 480 } };
 
     const acquireStream = async () => {
@@ -8098,19 +8060,14 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
         }
 
         try {
-            return await withTimeout(navigator.mediaDevices.getUserMedia({ video: videoConstraints }), 4500);
+            return await withTimeout(navigator.mediaDevices.getUserMedia({ video: videoConstraints }), 4000);
         } catch (e1) {
             if (!faceScanActive || myGen !== _faceScanGen) return null;
             try {
-                return await withTimeout(navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } } }), 3500);
+                return await withTimeout(navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' } }), 3500);
             } catch (e2) {
                 if (!faceScanActive || myGen !== _faceScanGen) return null;
-                try {
-                    return await withTimeout(navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' } }), 3500);
-                } catch (e3) {
-                    if (!faceScanActive || myGen !== _faceScanGen) return null;
-                    return await withTimeout(navigator.mediaDevices.getUserMedia({ video: true }), 3500);
-                }
+                return await withTimeout(navigator.mediaDevices.getUserMedia({ video: true }), 3500);
             }
         }
     };
@@ -8159,38 +8116,14 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
                 return;
             }
             faceScanStream = stream;
-            const zoomReadyPromise = useMobileNormalAngle ? enforceCameraZoom(stream) : Promise.resolve(false);
 
             if (faceScanVideoEl) {
                 let previewRevealed = !useMobileNormalAngle;
-                const revealNormalPreview = () => {
-                    if (!faceScanActive || myGen !== _faceScanGen || !faceScanVideoEl) return;
-                    if (useMobileNormalAngle) {
-                        faceScanVideoEl.classList.add('mobile-normal-angle');
-                        const normalXform = `scaleX(-1) scale(${MOBILE_NORMAL_CAM_ZOOM})`;
-                        faceScanVideoEl.style.transform = normalXform;
-                        faceScanVideoEl.style.webkitTransform = normalXform;
-                    }
+                const revealLockedPreview = () => {
+                    if (!faceScanActive || myGen !== _faceScanGen || !faceScanVideoEl || previewRevealed) return;
+                    previewRevealed = true;
                     faceScanVideoEl.style.opacity = '1';
                     faceScanVideoEl.classList.add('ready');
-                    previewRevealed = true;
-                };
-
-                const waitSettledThenReveal = (cb) => {
-                    if (!useMobileNormalAngle || previewRevealed) {
-                        revealNormalPreview();
-                        if (cb) cb();
-                        return;
-                    }
-                    Promise.race([
-                        zoomReadyPromise.then((didSwitchZoom) => didSwitchZoom ? new Promise(r => setTimeout(r, 170)) : null),
-                        new Promise(res => setTimeout(res, 240))
-                    ]).then(() => {
-                        requestAnimationFrame(() => {
-                            revealNormalPreview();
-                            if (cb) cb();
-                        });
-                    });
                 };
 
                 faceScanVideoEl.muted = true;
@@ -8209,7 +8142,9 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
                     if (faceScanVideoEl && faceScanVideoEl.paused) {
                         try { faceScanVideoEl.play().catch(() => {}); } catch(e) {}
                     }
-                    waitSettledThenReveal();
+                    if (!useMobileNormalAngle || (faceScanVideoEl.readyState >= 2 && faceScanVideoEl.videoWidth > 0)) {
+                        requestAnimationFrame(revealLockedPreview);
+                    }
                 };
 
                 const scanner = faceScanVideoEl.closest('.circular-scanner');
@@ -8221,39 +8156,44 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
                 const startLoops = () => {
                     if (loopsStarted || !faceScanActive || myGen !== _faceScanGen) return;
                     loopsStarted = true;
-                    waitSettledThenReveal(() => {
-                        if (!faceScanActive || myGen !== _faceScanGen) return;
-                        const WARMUP_MS = isMob ? 25 : 0;
-                        if (faceScanTimerId) clearTimeout(faceScanTimerId);
-                        const beginScan = () => {
-                            if (!faceScanActive || myGen !== _faceScanGen) return;
-                            if (faceScanStatusEl) {
-                                faceScanStatusEl.className = 'face-status';
-                                let textSpan = faceScanStatusEl.querySelector('.scan-status-text');
-                                if (textSpan && faceScanStatusEl.querySelector('.fa-circle-notch')) {
-                                    textSpan.textContent = 'Scanning (0%)';
-                                } else {
-                                    faceScanStatusEl.innerHTML = '<i class="fas fa-circle-notch fa-spin"></i> <span class="scan-status-text">Scanning (0%)</span>';
-                                }
-                            }
-                            if (faceScanDetailEl && !faceScanIsSettings) faceScanDetailEl.textContent = 'Hold steady...';
-                            if (faceScanTimerId) clearTimeout(faceScanTimerId);
-                            if (WARMUP_MS === 0) {
-                                runFaceScanLoop(myGen);
-                            } else {
-                                faceScanTimerId = setTimeout(() => runFaceScanLoop(myGen), 15);
-                            }
-                        };
-                        if (WARMUP_MS === 0) {
-                            beginScan();
-                        } else {
-                            faceScanTimerId = setTimeout(beginScan, WARMUP_MS);
-                        }
+                    if (useMobileNormalAngle) {
+                        requestAnimationFrame(revealLockedPreview);
+                    } else {
+                        previewRevealed = true;
+                        faceScanVideoEl.style.opacity = '1';
+                        faceScanVideoEl.classList.add('ready');
+                    }
 
-                        if (faceScanAnimationId) cancelAnimationFrame(faceScanAnimationId);
-                        _lastOverlayTick = performance.now();
-                        faceScanAnimationId = requestAnimationFrame(runFaceScanOverlay);
-                    });
+                    const WARMUP_MS = isMob ? 20 : 0;
+                    if (faceScanTimerId) clearTimeout(faceScanTimerId);
+                    const beginScan = () => {
+                        if (!faceScanActive || myGen !== _faceScanGen) return;
+                        if (faceScanStatusEl) {
+                            faceScanStatusEl.className = 'face-status';
+                            let textSpan = faceScanStatusEl.querySelector('.scan-status-text');
+                            if (textSpan && faceScanStatusEl.querySelector('.fa-circle-notch')) {
+                                textSpan.textContent = 'Scanning (0%)';
+                            } else {
+                                faceScanStatusEl.innerHTML = '<i class="fas fa-circle-notch fa-spin"></i> <span class="scan-status-text">Scanning (0%)</span>';
+                            }
+                        }
+                        if (faceScanDetailEl && !faceScanIsSettings) faceScanDetailEl.textContent = 'Hold steady...';
+                        if (faceScanTimerId) clearTimeout(faceScanTimerId);
+                        if (WARMUP_MS === 0) {
+                            runFaceScanLoop(myGen);
+                        } else {
+                            faceScanTimerId = setTimeout(() => runFaceScanLoop(myGen), 15);
+                        }
+                    };
+                    if (WARMUP_MS === 0) {
+                        beginScan();
+                    } else {
+                        faceScanTimerId = setTimeout(beginScan, WARMUP_MS);
+                    }
+
+                    if (faceScanAnimationId) cancelAnimationFrame(faceScanAnimationId);
+                    _lastOverlayTick = performance.now();
+                    faceScanAnimationId = requestAnimationFrame(runFaceScanOverlay);
                 };
 
                 if (faceScanVideoEl.readyState >= 2) {
