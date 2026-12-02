@@ -1632,7 +1632,6 @@ function setupEventListeners() {
 
     if (confirmCreateRoomBtn) {
         addFastClickListener(confirmCreateRoomBtn, () => {
-            loadFaceModels();
             let roomID = createRoomIdInput.value.trim();
             if (!roomID) {
                 roomID = Math.random().toString(36).substring(2, 9);
@@ -1662,7 +1661,6 @@ function setupEventListeners() {
     // Enter Room ID on home screen with fast tap
     if (joinRoomBtn) {
         addFastClickListener(joinRoomBtn, () => {
-            loadFaceModels();
             const roomID = joinRoomInput.value.trim();
             if (roomID) {
                 ensureSocketLive();
@@ -8000,7 +7998,6 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
     const hadActiveStream = !!faceScanStream;
     stopFaceScanFlow();
     const myGen = ++_faceScanGen;
-    loadFaceModels();
 
     faceScanIsSettings = isSettings;
     faceScanIsReScan   = isReScan;
@@ -8052,40 +8049,8 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
 
     if (!faceScanVideoEl) return;
 
-    const scanner = faceScanVideoEl.closest('.circular-scanner');
-    if (scanner) { scanner.className = 'circular-scanner scanning'; scanner.style.borderColor = ''; }
-
-    if (faceScanStatusEl) {
-        faceScanStatusEl.className = 'face-status';
-        faceScanStatusEl.innerHTML = '<i class="fas fa-circle-notch fa-spin"></i> <span class="scan-status-text">Starting Camera...</span>';
-    }
-    const initialBar = document.getElementById(isSettings ? 'settings-scan-progress-bar' : 'scan-progress-bar');
-    if (initialBar) initialBar.style.width = '0%';
-
-    // Hide face-not-found overlay
-    const faceNotFoundEl = document.getElementById(faceScanIsSettings ? 'settings-face-not-found' : 'face-not-found');
-    if (faceNotFoundEl) faceNotFoundEl.classList.add('hidden');
-
     const isMob = _isMobileUA();
     const useMobileNormalAngle = isMob || window.innerWidth <= 768;
-
-    if (faceScanVideoEl) {
-        // Pre-apply normal-angle transform BEFORE stream attaches, and keep hidden until zoom settles so no wide-angle flash occurs
-        if (useMobileNormalAngle) {
-            faceScanVideoEl.classList.add('mobile-normal-angle');
-            const normalXform = `scaleX(-1) scale(${MOBILE_NORMAL_CAM_ZOOM})`;
-            faceScanVideoEl.style.transform = normalXform;
-            faceScanVideoEl.style.webkitTransform = normalXform;
-        } else {
-            faceScanVideoEl.classList.remove('mobile-normal-angle');
-            faceScanVideoEl.style.transform = 'scaleX(-1)';
-            faceScanVideoEl.style.webkitTransform = 'scaleX(-1)';
-        }
-        faceScanVideoEl.style.display = 'block';
-        faceScanVideoEl.style.visibility = 'visible';
-        faceScanVideoEl.style.opacity = useMobileNormalAngle ? '0' : '1';
-        faceScanVideoEl.classList.remove('ready');
-    }
 
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         if (faceScanStatusEl) {
@@ -8095,12 +8060,12 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
         return;
     }
 
+    // Dispatch camera open IMMEDIATELY before any UI DOM churn or AI model loading
     const videoConstraints = isMob
         ? { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 }, zoom: { ideal: 1.0 } }
-        : { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } };
+        : { width: { ideal: 640 }, height: { ideal: 480 } };
 
     const acquireStream = async () => {
-        // Give mobile camera hardware 70ms to release previous stream if needed; desktop releases synchronously
         if (hadActiveStream && isMob) await new Promise(res => setTimeout(res, 70));
         if (!faceScanActive || myGen !== _faceScanGen) return null;
 
@@ -8108,6 +8073,16 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
             promise,
             new Promise((_, rej) => setTimeout(() => rej(new Error('Camera timeout')), ms))
         ]);
+
+        if (!isMob) {
+            // Desktop: fast-fail 1.8s on 640x480 and fall straight back to native { video: true }
+            try {
+                return await withTimeout(navigator.mediaDevices.getUserMedia({ video: videoConstraints }), 1800);
+            } catch (e1) {
+                if (!faceScanActive || myGen !== _faceScanGen) return null;
+                return await withTimeout(navigator.mediaDevices.getUserMedia({ video: true }), 4000);
+            }
+        }
 
         try {
             return await withTimeout(navigator.mediaDevices.getUserMedia({ video: videoConstraints }), 4500);
@@ -8127,7 +8102,42 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
         }
     };
 
-    acquireStream()
+    const streamPromise = acquireStream();
+
+    // Load models concurrently while hardware camera wakes up
+    loadFaceModels();
+
+    const scanner = faceScanVideoEl.closest('.circular-scanner');
+    if (scanner) { scanner.className = 'circular-scanner scanning'; scanner.style.borderColor = ''; }
+
+    if (faceScanStatusEl) {
+        faceScanStatusEl.className = 'face-status';
+        faceScanStatusEl.innerHTML = '<i class="fas fa-circle-notch fa-spin"></i> <span class="scan-status-text">Starting Camera...</span>';
+    }
+    const initialBar = document.getElementById(isSettings ? 'settings-scan-progress-bar' : 'scan-progress-bar');
+    if (initialBar) initialBar.style.width = '0%';
+
+    const faceNotFoundEl = document.getElementById(faceScanIsSettings ? 'settings-face-not-found' : 'face-not-found');
+    if (faceNotFoundEl) faceNotFoundEl.classList.add('hidden');
+
+    if (faceScanVideoEl) {
+        if (useMobileNormalAngle) {
+            faceScanVideoEl.classList.add('mobile-normal-angle');
+            const normalXform = `scaleX(-1) scale(${MOBILE_NORMAL_CAM_ZOOM})`;
+            faceScanVideoEl.style.transform = normalXform;
+            faceScanVideoEl.style.webkitTransform = normalXform;
+        } else {
+            faceScanVideoEl.classList.remove('mobile-normal-angle');
+            faceScanVideoEl.style.transform = 'scaleX(-1)';
+            faceScanVideoEl.style.webkitTransform = 'scaleX(-1)';
+        }
+        faceScanVideoEl.style.display = 'block';
+        faceScanVideoEl.style.visibility = 'visible';
+        faceScanVideoEl.style.opacity = useMobileNormalAngle ? '0' : '1';
+        faceScanVideoEl.classList.remove('ready');
+    }
+
+    streamPromise
         .then(stream => {
             if (!stream || !faceScanActive || myGen !== _faceScanGen) {
                 if (stream) {
@@ -8136,7 +8146,7 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
                 return;
             }
             faceScanStream = stream;
-            const zoomReadyPromise = enforceCameraZoom(stream);
+            const zoomReadyPromise = useMobileNormalAngle ? enforceCameraZoom(stream) : Promise.resolve();
 
             if (faceScanVideoEl) {
                 const revealNormalPreview = () => {
@@ -8164,12 +8174,16 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
 
                 faceScanVideoEl.onloadedmetadata = () => {
                     if (myGen !== _faceScanGen) return;
-                    Promise.race([
-                        enforceCameraZoom(stream),
-                        new Promise(res => setTimeout(res, 90))
-                    ]).then(() => {
-                        requestAnimationFrame(revealNormalPreview);
-                    });
+                    if (useMobileNormalAngle) {
+                        Promise.race([
+                            enforceCameraZoom(stream),
+                            new Promise(res => setTimeout(res, 90))
+                        ]).then(() => {
+                            requestAnimationFrame(revealNormalPreview);
+                        });
+                    } else {
+                        revealNormalPreview();
+                    }
                     if (faceScanVideoEl && faceScanVideoEl.paused) {
                         try { faceScanVideoEl.play().catch(() => {}); } catch(e) {}
                     }
@@ -8184,12 +8198,16 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
                 const startLoops = () => {
                     if (loopsStarted || !faceScanActive || myGen !== _faceScanGen) return;
                     loopsStarted = true;
-                    Promise.race([
-                        zoomReadyPromise,
-                        new Promise(res => setTimeout(res, useMobileNormalAngle ? 90 : 0))
-                    ]).then(() => {
-                        requestAnimationFrame(revealNormalPreview);
-                    });
+                    if (useMobileNormalAngle) {
+                        Promise.race([
+                            zoomReadyPromise,
+                            new Promise(res => setTimeout(res, 90))
+                        ]).then(() => {
+                            requestAnimationFrame(revealNormalPreview);
+                        });
+                    } else {
+                        revealNormalPreview();
+                    }
 
                     const WARMUP_MS = isMob ? ((faceScanIsReScan || faceScanIsSettings) ? 50 : 35) : 0;
                     if (faceScanTimerId) clearTimeout(faceScanTimerId);
