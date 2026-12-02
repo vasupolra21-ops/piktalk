@@ -512,8 +512,8 @@ function loadSavedProfile() {
 // Save this user's profile locally — keyed to their Face ID
 function saveProfileLocally(nickname, profilePic) {
     try {
-        localStorage.setItem('piktalk_face_nickname', nickname);
-        localStorage.setItem(_profileKey(), JSON.stringify({ nickname, profilePic: profilePic || null }));
+        _safeLocalSet('piktalk_face_nickname', nickname);
+        _safeLocalSet(_profileKey(), JSON.stringify({ nickname, profilePic: profilePic || null }));
 
         const faceUserId = localStorage.getItem('piktalk_face_userid');
         if (faceUserId) {
@@ -529,9 +529,11 @@ function saveProfileLocally(nickname, profilePic) {
             // Update local users database list (and merge any duplicate profiles of this face)
             saveUserInDatabase(faceUserId, descriptor, nickname, profilePic);
 
-            // Sync to server face registry for cross-device match
-            if (descriptor) {
-                _syncFaceToServer(faceUserId, descriptor, nickname, profilePic);
+            // Sync compact multi-pose gallery to server for cross-device match
+            const savedUser = getRegisteredUsers().find(u => u.faceUserId === faceUserId);
+            const gallery = savedUser && Array.isArray(savedUser.descriptors) ? savedUser.descriptors : null;
+            if (descriptor || (gallery && gallery.length > 0)) {
+                _syncFaceToServer(faceUserId, descriptor || gallery[0], nickname, profilePic, gallery);
             }
         }
     } catch(e) {
@@ -1885,6 +1887,7 @@ function setupEventListeners() {
         myUserId = '';
         faceCapturedDescriptor = null;
         _descriptorSamples = [];
+        _descriptorSampleWeights = [];
         _descriptorExtracting = false;
         localStorage.removeItem('piktalk_face_userid');
         localStorage.removeItem('piktalk_face_nickname');
@@ -6699,35 +6702,56 @@ let facePrevLandmarks = null;        // previous frame landmarks for liveness
 let faceMotionSum     = 0;           // accumulated motion score
 let faceCapturedDescriptor = null;   // Float32Array(128) for current scan
 let _descriptorSamples = [];          // multi-frame samples collected during scan for consensus centroid
+let _descriptorSampleWeights = [];    // quality score per captured sample
 
-// Compute L2-normalized mean centroid vector from multiple sampled face descriptors
-function computeCentroidDescriptor(samples) {
-    if (!samples || samples.length === 0) return null;
-    if (samples.length === 1) return samples[0];
-    const centroid = new Float32Array(128);
-    for (const s of samples) {
-        for (let i = 0; i < 128; i++) centroid[i] += s[i];
-    }
-    let norm = 0;
+// L2-normalize any 128-dim descriptor to unit length
+function normalizeDescriptor(desc) {
+    if (!desc || desc.length !== 128) return null;
+    const out = new Float32Array(128);
+    let normSq = 0;
     for (let i = 0; i < 128; i++) {
-        centroid[i] /= samples.length;
-        norm += centroid[i] * centroid[i];
+        const v = Number(desc[i]);
+        if (!Number.isFinite(v)) return null;
+        out[i] = v;
+        normSq += v * v;
     }
-    norm = Math.sqrt(norm);
-    if (norm > 0) {
-        for (let i = 0; i < 128; i++) centroid[i] /= norm;
-    }
-    return centroid;
+    const norm = Math.sqrt(normSq);
+    if (norm <= 1e-8) return null;
+    for (let i = 0; i < 128; i++) out[i] /= norm;
+    return out;
 }
 
-const FACE_MODEL_URL          = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api/model';
-const FACE_MODEL_FALLBACK_URL = 'https://unpkg.com/@vladmandic/face-api/model';
-const FACE_MATCH_DIST  = 0.33;   // calibrated euclidean distance with consensus centroid (same: 0.12-0.26, different: >=0.34)
-const RESCAN_ORIGIN_MATCH_DIST = 0.25; // strict threshold when re-scanning against the user already on screen
-const FACE_NO_FACE_MAX = 24;     // forgiving miss count (~3.5-4s) so mobile users can adjust camera angle during re-scan
-const FACE_LIVENESS_NEEDED = 8;  // fewer frames needed = faster scan completion
-const FACE_DETECT_SIZE = 160;    // downscaled canvas size for fast detection
-const FACE_DESC_SIZE   = 224;    // higher-res input for accurate 128-dim descriptor
+// Compute L2-normalized quality-weighted centroid vector from sampled face descriptors
+function computeCentroidDescriptor(samples, weights = null) {
+    if (!samples || samples.length === 0) return null;
+    if (samples.length === 1) return normalizeDescriptor(samples[0]);
+
+    const centroid = new Float32Array(128);
+    let weightSum = 0;
+    for (let idx = 0; idx < samples.length; idx++) {
+        const vec = normalizeDescriptor(samples[idx]);
+        if (!vec) continue;
+        const w = (weights && typeof weights[idx] === 'number' && weights[idx] > 0) ? weights[idx] : 1;
+        for (let i = 0; i < 128; i++) centroid[i] += vec[i] * w;
+        weightSum += w;
+    }
+    if (weightSum <= 0) return null;
+    for (let i = 0; i < 128; i++) centroid[i] /= weightSum;
+    return normalizeDescriptor(centroid);
+}
+
+const FACE_MODEL_URL             = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api/model';
+const FACE_MODEL_FALLBACK_URL    = 'https://unpkg.com/@vladmandic/face-api/model';
+const FACE_MATCH_DIST            = 0.435; // calibrated for normalized 128-d vectors across angle/pose/expression
+const FACE_MARGIN_MATCH_DIST     = 0.460; // extended match boundary when clearly separated from next nearest user
+const FACE_MARGIN_MIN_GAP        = 0.085; // minimum distance gap over 2nd user
+const FACE_MAX_EXEMPLARS         = 6;     // compact multi-pose exemplar cap per user
+const FACE_EXEMPLAR_COHESION_MAX = 0.48;  // anchor integrity guard against stranger contamination
+const FACE_EXEMPLAR_DUP_DIST     = 0.12;  // minimum difference before saving a new distinct pose exemplar
+const FACE_NO_FACE_MAX           = 24;
+const FACE_LIVENESS_NEEDED       = 8;
+const FACE_DETECT_SIZE           = 160;   // ultra-fast live tracking input size
+const FACE_DESC_SIZE             = 224;   // efficient single-pass extract resolution (256 on desktop)
 
 // Safe localStorage setter that evicts stale user avatar images if mobile 5MB quota is exceeded
 function _safeLocalSet(key, value) {
@@ -6863,49 +6887,122 @@ async function loadFaceModels() {
     faceModelsLoading = false;
 }
 
-// Hardware-accelerated 2D downscale canvas for instant mobile face detection
+// Hardware-accelerated reusable canvases for letterboxed detection and conditional ROI crop
 let _downscaleCanvas = null;
 let _downscaleCtx = null;
+let _roiCanvas = null;
+let _roiCtx = null;
 
-function getDownscaledDetectionCanvas(video, targetSize = 160) {
+function _ensureCanvas2d(isRoi, targetSize) {
+    if (isRoi) {
+        if (!_roiCanvas) {
+            _roiCanvas = document.createElement('canvas');
+            _roiCtx = _roiCanvas.getContext('2d', { willReadFrequently: true });
+        }
+        if (_roiCanvas.width !== targetSize || _roiCanvas.height !== targetSize) {
+            _roiCanvas.width = targetSize;
+            _roiCanvas.height = targetSize;
+        }
+        return { canvas: _roiCanvas, ctx: _roiCtx };
+    }
+    if (!_downscaleCanvas) {
+        _downscaleCanvas = document.createElement('canvas');
+        _downscaleCtx = _downscaleCanvas.getContext('2d', { willReadFrequently: true });
+    }
+    if (_downscaleCanvas.width !== targetSize || _downscaleCanvas.height !== targetSize) {
+        _downscaleCanvas.width = targetSize;
+        _downscaleCanvas.height = targetSize;
+    }
+    return { canvas: _downscaleCanvas, ctx: _downscaleCtx };
+}
+
+// Letterbox full camera frame inside targetSize x targetSize so off-center/tilted heads never clip
+function getLetterboxedDetectionCanvas(video, targetSize = FACE_DETECT_SIZE) {
     if (!video || video.readyState < 2) return null;
     const vw = video.videoWidth || 0;
     const vh = video.videoHeight || 0;
     if (vw <= 0 || vh <= 0) return null;
 
-    if (!_downscaleCanvas) {
-        _downscaleCanvas = document.createElement('canvas');
-        _downscaleCanvas.width = targetSize;
-        _downscaleCanvas.height = targetSize;
-        _downscaleCtx = _downscaleCanvas.getContext('2d', { willReadFrequently: true });
-    }
-    if (_downscaleCanvas.width !== targetSize) {
-        _downscaleCanvas.width = targetSize;
-        _downscaleCanvas.height = targetSize;
-    }
-    
-    const minDim = Math.min(vw, vh);
-    const sx = (vw - minDim) / 2;
-    const sy = (vh - minDim) / 2;
-    
+    const { canvas, ctx } = _ensureCanvas2d(false, targetSize);
+    const scale = targetSize / Math.max(vw, vh);
+    const dw = vw * scale;
+    const dh = vh * scale;
+    const dx = (targetSize - dw) / 2;
+    const dy = (targetSize - dh) / 2;
+
     try {
-        _downscaleCtx.drawImage(video, sx, sy, minDim, minDim, 0, 0, targetSize, targetSize);
-        return _downscaleCanvas;
+        ctx.fillStyle = '#0f172a';
+        ctx.fillRect(0, 0, targetSize, targetSize);
+        ctx.drawImage(video, 0, 0, vw, vh, dx, dy, dw, dh);
+        return { canvas, scale, dx, dy, vw, vh, targetSize };
     } catch(e) {
         return null;
     }
 }
 
-// Ultra-fast lightweight detector for instant tracking (<10ms on mobile)
+function getDownscaledDetectionCanvas(video, targetSize = FACE_DETECT_SIZE) {
+    const meta = getLetterboxedDetectionCanvas(video, targetSize);
+    return meta ? meta.canvas : null;
+}
+
+// Conditional full-res padded ROI zoom (runs only when user's face is small/far in frame)
+function _cropFaceRoiCanvas(video, box, meta, outSize) {
+    const { vw, vh, scale, dx: mapDx, dy: mapDy } = meta;
+    const vx = (box.x - mapDx) / scale;
+    const vy = (box.y - mapDy) / scale;
+    const vBoxW = box.width / scale;
+    const vBoxH = box.height / scale;
+    if (vBoxW <= 8 || vBoxH <= 8) return null;
+
+    const side = Math.max(vBoxW, vBoxH) * 1.75;
+    const sx = (vx + vBoxW * 0.5) - side / 2;
+    const sy = (vy + vBoxH * 0.48) - side / 2;
+    const clampSx = Math.max(0, sx);
+    const clampSy = Math.max(0, sy);
+    const clampW = Math.min(vw, sx + side) - clampSx;
+    const clampH = Math.min(vh, sy + side) - clampSy;
+    if (clampW <= 8 || clampH <= 8) return null;
+
+    const ratio = outSize / side;
+    const { canvas, ctx } = _ensureCanvas2d(true, outSize);
+    try {
+        ctx.fillStyle = '#0f172a';
+        ctx.fillRect(0, 0, outSize, outSize);
+        ctx.drawImage(video, clampSx, clampSy, clampW, clampH, (clampSx - sx) * ratio, (clampSy - sy) * ratio, clampW * ratio, clampH * ratio);
+        return canvas;
+    } catch(e) {
+        return null;
+    }
+}
+
+// Validate landmark eye geometry & confidence so blurry/bad alignments never pollute biometric scores
+function _assessFaceQuality(det, canvasSize) {
+    if (!det || !det.detection || !det.landmarks) return { valid: false, quality: 0, reason: 'no_face' };
+    const box = det.detection.box;
+    const score = typeof det.detection.score === 'number' ? det.detection.score : 0;
+    if (score < 0.25) return { valid: false, quality: 0, reason: 'low_confidence' };
+    if (!box || box.width < canvasSize * 0.13) return { valid: false, quality: 0, reason: 'too_far' };
+
+    const pts = det.landmarks.positions;
+    if (!pts || pts.length < 68) return { valid: true, quality: score, reason: 'ok' };
+    let lx = 0, ly = 0, rx = 0, ry = 0;
+    for (let i = 36; i <= 41; i++) { lx += pts[i].x; ly += pts[i].y; }
+    for (let i = 42; i <= 47; i++) { rx += pts[i].x; ry += pts[i].y; }
+    const eyeDist = Math.hypot((rx - lx) / 6, (ry - ly) / 6);
+    if (eyeDist < box.width * 0.14) return { valid: false, quality: 0, reason: 'bad_landmarks' };
+
+    const sizeFactor = Math.min(1, box.width / (canvasSize * 0.44));
+    const quality = Math.max(0.3, Math.min(1, score * 0.6 + sizeFactor * 0.4));
+    return { valid: true, quality, reason: 'ok' };
+}
+
+// Ultra-fast lightweight tracker for live ring/presence feedback (<10ms on mobile)
 async function detectFaceFast(video) {
     if (!faceModelsLoaded || !video || video.readyState < 2) return null;
-    const vw = video.videoWidth || 0;
-    const vh = video.videoHeight || 0;
-    if (vw <= 0 || vh <= 0) return null;
+    if (!(video.videoWidth > 0) || !(video.videoHeight > 0)) return null;
 
     try {
-        // Downscaled canvas avoids full-res GPU upload overhead — fastest possible detection
-        const opts = new faceapi.TinyFaceDetectorOptions({ inputSize: FACE_DETECT_SIZE, scoreThreshold: 0.15 });
+        const opts = new faceapi.TinyFaceDetectorOptions({ inputSize: FACE_DETECT_SIZE, scoreThreshold: 0.22 });
         const source = getDownscaledDetectionCanvas(video, FACE_DETECT_SIZE) || video;
         const det = await faceapi.detectSingleFace(source, opts);
         return det || null;
@@ -6914,23 +7011,54 @@ async function detectFaceFast(video) {
     }
 }
 
-// Descriptor extractor using 224x224 cropped square canvas (falls back cleanly to 160x160 if needed)
+// Efficient single-pass descriptor extractor with automatic ROI zoom only if face is small/distant
 async function extractFaceDescriptor(video) {
     if (!faceModelsLoaded || !video || video.readyState < 2) return null;
-    const vw = video.videoWidth || 0;
-    const vh = video.videoHeight || 0;
-    if (vw <= 0 || vh <= 0) return null;
+    if (!(video.videoWidth > 0) || !(video.videoHeight > 0)) return null;
+
+    const isMobile = _isMobileUA() || window.innerWidth <= 768;
+    const inputSize = isMobile ? FACE_DESC_SIZE : 256;
 
     try {
-        const source = getDownscaledDetectionCanvas(video, FACE_DESC_SIZE) || video;
-        const opts = new faceapi.TinyFaceDetectorOptions({ inputSize: FACE_DESC_SIZE, scoreThreshold: 0.12 });
-        let det = await faceapi.detectSingleFace(source, opts).withFaceLandmarks().withFaceDescriptor();
-        if (!det || !det.descriptor) {
-            const fastSrc = getDownscaledDetectionCanvas(video, FACE_DETECT_SIZE) || source;
-            const fallbackOpts = new faceapi.TinyFaceDetectorOptions({ inputSize: FACE_DETECT_SIZE, scoreThreshold: 0.08 });
-            det = await faceapi.detectSingleFace(fastSrc, fallbackOpts).withFaceLandmarks().withFaceDescriptor();
+        const meta = getLetterboxedDetectionCanvas(video, inputSize);
+        if (!meta) return null;
+
+        const opts = new faceapi.TinyFaceDetectorOptions({ inputSize, scoreThreshold: 0.26 });
+        let det = await faceapi.detectSingleFace(meta.canvas, opts).withFaceLandmarks().withFaceDescriptor();
+
+        if (!det) {
+            // Fast 160 fallback locate when face is angled or lower contrast
+            const lowOpts = new faceapi.TinyFaceDetectorOptions({ inputSize: FACE_DETECT_SIZE, scoreThreshold: 0.20 });
+            const fastMeta = getLetterboxedDetectionCanvas(video, FACE_DETECT_SIZE);
+            const rough = fastMeta ? await faceapi.detectSingleFace(fastMeta.canvas, lowOpts) : null;
+            if (rough && rough.box) {
+                const zoomCanvas = _cropFaceRoiCanvas(video, rough.box, fastMeta, inputSize);
+                if (zoomCanvas) {
+                    det = await faceapi.detectSingleFace(zoomCanvas, opts).withFaceLandmarks().withFaceDescriptor();
+                }
+            }
+        } else if (det.detection && det.detection.box && det.detection.box.width < inputSize * 0.34) {
+            // Distant face detected cleanly -> run 1 zoomed full-res ROI pass for crisp landmark alignment
+            const zoomCanvas = _cropFaceRoiCanvas(video, det.detection.box, meta, inputSize);
+            if (zoomCanvas) {
+                const zoomedDet = await faceapi.detectSingleFace(zoomCanvas, opts).withFaceLandmarks().withFaceDescriptor();
+                if (zoomedDet && zoomedDet.descriptor) det = zoomedDet;
+            }
         }
-        return det || null;
+
+        if (!det || !det.descriptor) return null;
+        const q = _assessFaceQuality(det, inputSize);
+        if (!q.valid) return { reason: q.reason, descriptor: null };
+
+        const normDesc = normalizeDescriptor(det.descriptor);
+        if (!normDesc) return null;
+        return {
+            detection: det.detection,
+            landmarks: det.landmarks,
+            descriptor: normDesc,
+            quality: q.quality,
+            reason: 'ok'
+        };
     } catch (e) {
         return null;
     }
@@ -6954,7 +7082,7 @@ function landmarkMotion(prev, curr) {
     return sum / pts.length;
 }
 
-// Get list of all registered users
+// Get list of all registered users with normalized compact pose galleries
 function getRegisteredUsers() {
     try {
         const raw = localStorage.getItem('piktalk_users');
@@ -6964,33 +7092,35 @@ function getRegisteredUsers() {
         let modified = false;
         const validUsers = parsed.filter(u => u && u.faceUserId && Array.isArray(u.descriptor) && u.descriptor.length === 128);
 
-        // Sanitize existing stored profiles to purge contaminated descriptors from other people
         for (const u of validUsers) {
-            if (Array.isArray(u.descriptors) && u.descriptors.length > 1) {
-                const primary = u.descriptors[0];
-                const cleanList = [primary];
+            if (Array.isArray(u.descriptors) && u.descriptors.length > 0) {
+                const primary = normalizeDescriptor(u.descriptors[0]);
+                const cleanList = primary ? [Array.from(primary)] : [];
                 for (let i = 1; i < u.descriptors.length; i++) {
-                    const d = u.descriptors[i];
-                    if (d && d.length === 128) {
-                        const dist = faceapi.euclideanDistance(new Float32Array(primary), new Float32Array(d));
-                        // If an exemplar differs by >= 0.25 from primary, it is a different person's face!
-                        if (dist < 0.25) {
-                            cleanList.push(d);
+                    const vec = normalizeDescriptor(u.descriptors[i]);
+                    if (vec && primary) {
+                        const dist = faceapi.euclideanDistance(primary, vec);
+                        if (dist < FACE_EXEMPLAR_COHESION_MAX) {
+                            cleanList.push(Array.from(vec));
                         } else {
                             modified = true;
-                            console.warn(`[FaceID] Purged contaminated exemplar from user "${u.nickname}" (dist: ${dist.toFixed(4)})`);
+                            console.warn(`[FaceID] Purged invalid outlier exemplar from user "${u.nickname}" (dist: ${dist.toFixed(4)})`);
                         }
+                    } else if (vec) {
+                        cleanList.push(Array.from(vec));
+                    } else {
+                        modified = true;
                     }
                 }
                 if (cleanList.length !== u.descriptors.length) {
                     u.descriptors = cleanList;
-                    const centroid = computeCentroidDescriptor(cleanList.map(d => new Float32Array(d)));
+                    const centroid = computeCentroidDescriptor(cleanList);
                     if (centroid) u.descriptor = Array.from(centroid);
                 }
             }
         }
         if (modified) {
-            localStorage.setItem('piktalk_users', JSON.stringify(validUsers));
+            _safeLocalSet('piktalk_users', JSON.stringify(validUsers));
         }
         return validUsers;
     } catch(e) {
@@ -6998,57 +7128,112 @@ function getRegisteredUsers() {
     }
 }
 
-// Find matching user for a descriptor — checks registered users list only
-function findMatchingUser(desc, opts = {}) {
-    if (!desc) return null;
-    const isReScan = opts.isReScan || false;
-    const originUserId = opts.originUserId || null;
+// Compute hybrid score across a user's pose gallery + centroid against query descriptors
+function _scoreLocalUserGallery(userObj, queryDescs) {
+    const gallery = [];
+    if (Array.isArray(userObj.descriptors)) {
+        for (const d of userObj.descriptors) {
+            const n = normalizeDescriptor(d);
+            if (n) gallery.push(n);
+        }
+    }
+    const centroid = normalizeDescriptor(userObj.descriptor);
+    if (gallery.length === 0 && centroid) gallery.push(centroid);
+    if (gallery.length === 0) return Infinity;
+
+    let bestScore = Infinity;
+    for (const q of queryDescs) {
+        let min1 = Infinity;
+        let min2 = Infinity;
+        for (const ex of gallery) {
+            const dist = faceapi.euclideanDistance(ex, q);
+            if (dist < min1) { min2 = min1; min1 = dist; }
+            else if (dist < min2) { min2 = dist; }
+        }
+        const cDist = centroid ? faceapi.euclideanDistance(centroid, q) : min1;
+        let score = min1;
+        if (gallery.length >= 2 && Number.isFinite(min2)) {
+            score = min1 * 0.72 + Math.min((min1 + min2) / 2, cDist) * 0.28;
+        }
+        if (score < bestScore) bestScore = score;
+    }
+    return bestScore;
+}
+
+// Find nearest registered user with confidence metadata (re-scans compete fairly without 0.25 penalty)
+function findMatchingUserDetailed(desc, opts = {}) {
+    const queryDescs = [];
+    const normMain = normalizeDescriptor(desc);
+    if (normMain) queryDescs.push(normMain);
+    if (Array.isArray(opts.queries)) {
+        for (const q of opts.queries) {
+            const n = normalizeDescriptor(q);
+            if (n) queryDescs.push(n);
+        }
+    }
+    if (queryDescs.length === 0) return null;
 
     const users = getRegisteredUsers();
     let bestMatch = null;
     let bestDist = Infinity;
+    let secondBestDist = Infinity;
+    let candidateCount = 0;
+
     for (const u of users) {
-        // Only match users who have a real, non-empty nickname
         if (u && u.descriptor && u.nickname && typeof u.nickname === 'string' && u.nickname.trim()) {
-            let minDistForUser = Infinity;
-            if (Array.isArray(u.descriptors) && u.descriptors.length > 0) {
-                for (const d of u.descriptors) {
-                    if (d && d.length === 128) {
-                        const dist = faceapi.euclideanDistance(new Float32Array(d), desc);
-                        if (dist < minDistForUser) minDistForUser = dist;
-                    }
-                }
-            }
-            if (u.descriptor && u.descriptor.length === 128) {
-                const dist = faceapi.euclideanDistance(new Float32Array(u.descriptor), desc);
-                if (dist < minDistForUser) minDistForUser = dist;
-            }
-
-            // Stricter threshold if re-scanning from this specific user
-            const allowedDist = (isReScan && originUserId && u.faceUserId === originUserId)
-                ? RESCAN_ORIGIN_MATCH_DIST
-                : FACE_MATCH_DIST;
-
-            console.log(`[FaceID] Comparing against "${u.nickname}". Distance: ${minDistForUser.toFixed(4)} (Threshold: ${allowedDist})`);
-            if (minDistForUser < allowedDist && minDistForUser < bestDist) {
-                bestDist = minDistForUser;
+            candidateCount++;
+            const scoreDist = _scoreLocalUserGallery(u, queryDescs);
+            console.log(`[FaceID] Comparing against "${u.nickname}". Score: ${scoreDist.toFixed(4)} (Limit: ${FACE_MATCH_DIST})`);
+            if (scoreDist < bestDist) {
+                secondBestDist = bestDist;
+                bestDist = scoreDist;
                 bestMatch = u;
+            } else if (scoreDist < secondBestDist) {
+                secondBestDist = scoreDist;
             }
         }
     }
-    return bestMatch || null;
+
+    const clearMargin = (candidateCount >= 2 && (secondBestDist - bestDist) >= FACE_MARGIN_MIN_GAP);
+    const accepted = bestMatch && (
+        bestDist < FACE_MATCH_DIST ||
+        (clearMargin && bestDist < FACE_MARGIN_MATCH_DIST)
+    );
+    if (!accepted) return null;
+
+    return {
+        user: bestMatch,
+        distance: bestDist,
+        confidentForLearning: bestDist < 0.415 || clearMargin || candidateCount === 1
+    };
 }
 
-// Save/update a user in the database
-function saveUserInDatabase(faceUserId, descriptor, nickname, profilePic) {
+function findMatchingUser(desc, opts = {}) {
+    const res = findMatchingUserDetailed(desc, opts);
+    return res ? res.user : null;
+}
+
+// Save/update a user in local database (accepts single descriptor or array of pose exemplars)
+function saveUserInDatabase(faceUserId, descriptorOrList, nickname, profilePic) {
     const users = getRegisteredUsers();
     let idx = users.findIndex(u => u.faceUserId === faceUserId);
-    
-    let descriptorArray = descriptor ? Array.from(descriptor) : null;
+
+    const incomingRaw = [];
+    if (Array.isArray(descriptorOrList) && Array.isArray(descriptorOrList[0])) {
+        descriptorOrList.forEach(item => {
+            const n = normalizeDescriptor(item);
+            if (n) incomingRaw.push(Array.from(n));
+        });
+    } else if (descriptorOrList) {
+        const n = normalizeDescriptor(descriptorOrList);
+        if (n) incomingRaw.push(Array.from(n));
+    }
+
+    let descriptorArray = incomingRaw[0] || null;
     if (!descriptorArray && idx !== -1) {
         descriptorArray = users[idx].descriptor;
     }
-    
+
     let userNickname = nickname !== undefined ? nickname : '';
     if (userNickname === '' && idx !== -1) {
         userNickname = users[idx].nickname;
@@ -7059,31 +7244,31 @@ function saveUserInDatabase(faceUserId, descriptor, nickname, profilePic) {
         userProfilePic = users[idx].profilePic;
     }
 
-    let descriptorsList = (idx !== -1 && Array.isArray(users[idx].descriptors)) ? users[idx].descriptors : [];
-    if (descriptorArray) {
-        // Only accept exemplar if it belongs to THIS person (dist < 0.22 from primary)
-        const primary = descriptorsList.length > 0 ? descriptorsList[0] : null;
-        let isSamePerson = true;
-        if (primary && primary.length === 128) {
-            const distFromPrimary = faceapi.euclideanDistance(new Float32Array(primary), new Float32Array(descriptorArray));
-            if (distFromPrimary >= 0.22) {
-                isSamePerson = false; // reject contaminated descriptor from another person!
-            }
+    let descriptorsList = (idx !== -1 && Array.isArray(users[idx].descriptors)) ? users[idx].descriptors.slice() : [];
+    for (const cand of incomingRaw) {
+        const candVec = normalizeDescriptor(cand);
+        if (!candVec) continue;
+        if (descriptorsList.length === 0) {
+            descriptorsList.push(Array.from(candVec));
+            continue;
         }
-
-        if (isSamePerson) {
-            const isDuplicate = descriptorsList.some(d => {
-                if (!d || d.length !== 128) return false;
-                return faceapi.euclideanDistance(new Float32Array(d), new Float32Array(descriptorArray)) < 0.12;
-            });
-            if (!isDuplicate) {
-                descriptorsList.push(descriptorArray);
-                if (descriptorsList.length > 4) descriptorsList.shift();
+        const primary = normalizeDescriptor(descriptorsList[0]);
+        if (primary && faceapi.euclideanDistance(primary, candVec) >= FACE_EXEMPLAR_COHESION_MAX) {
+            continue;
+        }
+        const isDuplicate = descriptorsList.some(d => {
+            const ex = normalizeDescriptor(d);
+            return ex ? faceapi.euclideanDistance(ex, candVec) < FACE_EXEMPLAR_DUP_DIST : false;
+        });
+        if (!isDuplicate) {
+            descriptorsList.push(Array.from(candVec));
+            if (descriptorsList.length > FACE_MAX_EXEMPLARS) {
+                descriptorsList.splice(1, 1); // preserve anchor [0], rotate oldest non-anchor pose
             }
         }
     }
 
-    const centroidDesc = descriptorsList.length > 0 ? computeCentroidDescriptor(descriptorsList.map(d => new Float32Array(d))) : null;
+    const centroidDesc = descriptorsList.length > 0 ? computeCentroidDescriptor(descriptorsList) : null;
     const finalDescriptor = centroidDesc ? Array.from(centroidDesc) : descriptorArray;
 
     const userObj = {
@@ -7418,11 +7603,14 @@ async function runFaceScanLoop(gen) {
 
     faceScanIsProcessing = true;
     const faceNotFoundEl = document.getElementById(faceScanIsSettings ? 'settings-face-not-found' : 'face-not-found');
-    const neededSamples = isMobileDevice ? 1 : 2;
+    const neededSamples = 2;
+    let nextDelay = loopDelay;
 
     try {
         let hasFace = false;
-        if (faceScanFaceInFrame && _descriptorSamples.length < neededSamples) {
+        let guidanceText = 'Hold steady...';
+
+        if (_descriptorSamples.length < neededSamples) {
             _descriptorExtracting = true;
             const fullDet = await extractFaceDescriptor(video);
             _descriptorExtracting = false;
@@ -7431,11 +7619,16 @@ async function runFaceScanLoop(gen) {
             if (fullDet && fullDet.descriptor) {
                 hasFace = true;
                 _descriptorSamples.push(fullDet.descriptor);
-                faceCapturedDescriptor = computeCentroidDescriptor(_descriptorSamples);
+                _descriptorSampleWeights.push(fullDet.quality || 0.8);
+                faceCapturedDescriptor = computeCentroidDescriptor(_descriptorSamples, _descriptorSampleWeights);
             } else if (fullDet) {
                 hasFace = true;
+                if (fullDet.reason === 'too_far') guidanceText = 'Move slightly closer...';
+                else if (fullDet.reason === 'bad_landmarks') guidanceText = 'Keep face well lit...';
             }
         } else {
+            // Once samples are captured, use a lightweight presence check at relaxed cadence so UI stays silky 60/120fps
+            nextDelay = isMobileDevice ? 180 : 120;
             const detection = await detectFaceFast(video);
             if (!faceScanActive || faceScanLivenessVerified || activeGen !== _faceScanGen) return;
             hasFace = !!detection;
@@ -7454,7 +7647,7 @@ async function runFaceScanLoop(gen) {
                 if (faceNotFoundEl)   faceNotFoundEl.classList.remove('hidden');
                 return;
             }
-            if (faceScanDetailEl) faceScanDetailEl.textContent = 'Position face inside the green guide';
+            if (faceScanDetailEl) faceScanDetailEl.textContent = 'Center face inside the green guide';
             return;
         }
 
@@ -7462,7 +7655,7 @@ async function runFaceScanLoop(gen) {
         faceScanFaceInFrame = true;
         faceNoFaceCount = 0;
         if (faceNotFoundEl) faceNotFoundEl.classList.add('hidden');
-        if (faceScanDetailEl) faceScanDetailEl.textContent = "Hold steady...";
+        if (faceScanDetailEl) faceScanDetailEl.textContent = guidanceText;
 
         // If progress reached 100% right as descriptor completed, trigger completion cleanly
         if (faceScanLivenessDisplayProgress >= 100 && !faceScanLivenessVerified && faceCapturedDescriptor) {
@@ -7476,36 +7669,58 @@ async function runFaceScanLoop(gen) {
         _descriptorExtracting = false;
         faceScanIsProcessing = false;
         if (faceScanActive && !faceScanLivenessVerified && activeGen === _faceScanGen) {
-            faceScanTimerId = setTimeout(() => runFaceScanLoop(activeGen), loopDelay);
+            faceScanTimerId = setTimeout(() => runFaceScanLoop(activeGen), nextDelay);
         }
     }
+}
+
+// Helper: persist multi-pose scan results into local DB and return user's synced gallery + centroid
+function _saveAndCollectGallery(faceUserId, descriptorsToAdd, nickname, profilePic) {
+    saveUserInDatabase(faceUserId, descriptorsToAdd, nickname, profilePic);
+    const updatedUser = getRegisteredUsers().find(u => u.faceUserId === faceUserId);
+    const centroid = (updatedUser && updatedUser.descriptor) ? new Float32Array(updatedUser.descriptor) : null;
+    const gallery = (updatedUser && Array.isArray(updatedUser.descriptors)) ? updatedUser.descriptors : null;
+    return { centroid, gallery };
 }
 
 // Called when liveness + face verification is complete (bulletproof against localStorage/network errors)
 async function _onFaceScanComplete() {
     const descriptor = faceCapturedDescriptor;
+    const scanQueries = [];
+    if (descriptor) scanQueries.push(descriptor);
+    for (const s of _descriptorSamples) {
+        const n = normalizeDescriptor(s);
+        if (n) scanQueries.push(n);
+    }
+    const scanArrays = scanQueries.map(v => Array.from(v));
 
     try {
         if (faceScanIsSettings) {
             saveBiometrics(null, faceScanVideoEl);
-            if (descriptor) saveFaceDescriptor(descriptor);
             const faceId = localStorage.getItem('piktalk_face_userid');
-            if (faceId && descriptor) {
+            if (descriptor) _safeLocalSet('piktalk_face_descriptor', JSON.stringify(Array.from(descriptor)));
+            if (faceId && scanArrays.length > 0) {
                 const nickname = localStorage.getItem('piktalk_face_nickname') || '';
-                _syncFaceToServer(faceId, descriptor, nickname, myProfilePic || null);
+                const { centroid, gallery } = _saveAndCollectGallery(faceId, scanArrays, nickname, myProfilePic || null);
+                _syncFaceToServer(faceId, centroid || descriptor, nickname, myProfilePic || null, gallery);
+            } else if (descriptor) {
+                saveFaceDescriptor(descriptor);
             }
             handleScanSuccess('Face ID registered successfully!');
             _reScanOriginUserId = null;
             return;
         }
 
-        // ── Step 1: Check local device database first (fast) ──
-        const localMatch = findMatchingUser(descriptor, {
+        // ── Step 1: Check local device multi-pose database first (fast) ──
+        const localMatchRes = findMatchingUserDetailed(descriptor, {
             isReScan: faceScanIsReScan,
-            originUserId: _reScanOriginUserId
+            originUserId: _reScanOriginUserId,
+            queries: _descriptorSamples
         });
+        const localMatch = localMatchRes ? localMatchRes.user : null;
+
         if (localMatch) {
-            console.log(`[FaceID] Local match found: "${localMatch.nickname}" (ID: ${localMatch.faceUserId})`);
+            console.log(`[FaceID] Local match found: "${localMatch.nickname}" (ID: ${localMatch.faceUserId}, score: ${localMatchRes.distance.toFixed(4)})`);
             _safeLocalSet('piktalk_face_userid', localMatch.faceUserId);
             myUserId = localMatch.faceUserId;
             try { sessionStorage.setItem('piktalk_userId', localMatch.faceUserId); } catch(e) {}
@@ -7526,17 +7741,22 @@ async function _onFaceScanComplete() {
 
             if (descriptor) {
                 try {
-                    const oldDesc = localMatch.descriptor ? new Float32Array(localMatch.descriptor) : null;
-                    const matchDist = (oldDesc && oldDesc.length === 128) ? faceapi.euclideanDistance(oldDesc, descriptor) : 0;
-                    if (oldDesc && oldDesc.length === 128 && matchDist < 0.20) {
-                        let blended = new Float32Array(128);
-                        for (let i = 0; i < 128; i++) blended[i] = oldDesc[i] * 0.95 + descriptor[i] * 0.05;
-                        _safeLocalSet('piktalk_face_descriptor', JSON.stringify(Array.from(blended)));
-                        saveUserInDatabase(localMatch.faceUserId, blended, localMatch.nickname, myProfilePic || localMatch.profilePic || null);
-                        _syncFaceToServer(localMatch.faceUserId, blended, localMatch.nickname || '', myProfilePic || localMatch.profilePic || null);
-                    } else {
-                        saveUserInDatabase(localMatch.faceUserId, null, localMatch.nickname, myProfilePic || localMatch.profilePic || null);
-                    }
+                    const toLearn = localMatchRes.confidentForLearning ? scanArrays : null;
+                    const { centroid, gallery } = _saveAndCollectGallery(
+                        localMatch.faceUserId,
+                        toLearn,
+                        localMatch.nickname,
+                        myProfilePic || localMatch.profilePic || null
+                    );
+                    const activeDesc = centroid || descriptor;
+                    _safeLocalSet('piktalk_face_descriptor', JSON.stringify(Array.from(activeDesc)));
+                    _syncFaceToServer(
+                        localMatch.faceUserId,
+                        activeDesc,
+                        localMatch.nickname || '',
+                        myProfilePic || localMatch.profilePic || null,
+                        gallery
+                    );
                 } catch(e) {
                     saveUserInDatabase(localMatch.faceUserId, null, localMatch.nickname, myProfilePic || localMatch.profilePic || null);
                 }
@@ -7547,7 +7767,7 @@ async function _onFaceScanComplete() {
             return;
         }
 
-        // ── Step 2: No local match → query server for cross-device match (bounded 3s timeout) ──
+        // ── Step 2: No local match → query server multi-pose registry for cross-device match (bounded 3s timeout) ──
         if (descriptor && navigator.onLine !== false) {
             if (faceScanStatusEl) {
                 faceScanStatusEl.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Checking identity...';
@@ -7562,6 +7782,7 @@ async function _onFaceScanComplete() {
                     signal: ctrl ? ctrl.signal : undefined,
                     body: JSON.stringify({
                         descriptor: Array.from(descriptor),
+                        descriptors: _descriptorSamples.slice(0, 3).map(d => Array.from(d)),
                         isReScan: faceScanIsReScan,
                         originUserId: _reScanOriginUserId
                     })
@@ -7570,7 +7791,7 @@ async function _onFaceScanComplete() {
                 if (resp.ok) {
                     const data = await resp.json();
                     if (data.matched && data.nickname && data.nickname.trim()) {
-                        console.log('[FaceID] Cross-device match found! User:', data.faceUserId, 'dist:', data.distance);
+                        console.log('[FaceID] Cross-device match found! User:', data.faceUserId, 'score:', data.distance);
                         _safeLocalSet('piktalk_face_userid', data.faceUserId);
                         myUserId = data.faceUserId;
                         try { sessionStorage.setItem('piktalk_userId', data.faceUserId); } catch(e) {}
@@ -7586,9 +7807,25 @@ async function _onFaceScanComplete() {
                         const profKey = `piktalk_profile_${data.faceUserId}`;
                         _safeLocalSet(profKey, JSON.stringify({ nickname: data.nickname || '', profilePic: myProfilePic || data.profilePic || null }));
 
-                        saveUserInDatabase(data.faceUserId, descriptor, data.nickname || '', myProfilePic || data.profilePic || null);
-                        _safeLocalSet('piktalk_face_descriptor', JSON.stringify(Array.from(descriptor)));
-                        _syncFaceToServer(data.faceUserId, descriptor, data.nickname || '', myProfilePic || data.profilePic || null);
+                        const combinedIncoming = [];
+                        if (Array.isArray(data.descriptors)) {
+                            data.descriptors.forEach(d => { if (Array.isArray(d)) combinedIncoming.push(d); });
+                        } else if (Array.isArray(data.descriptor)) {
+                            combinedIncoming.push(data.descriptor);
+                        }
+                        if (typeof data.distance !== 'number' || data.distance < 0.42) {
+                            scanArrays.forEach(a => combinedIncoming.push(a));
+                        }
+
+                        const { centroid, gallery } = _saveAndCollectGallery(
+                            data.faceUserId,
+                            combinedIncoming,
+                            data.nickname || '',
+                            myProfilePic || data.profilePic || null
+                        );
+                        const activeDesc = centroid || descriptor;
+                        _safeLocalSet('piktalk_face_descriptor', JSON.stringify(Array.from(activeDesc)));
+                        _syncFaceToServer(data.faceUserId, activeDesc, data.nickname || '', myProfilePic || data.profilePic || null, gallery);
 
                         handleScanSuccess('Welcome back!');
                         _reScanOriginUserId = null;
@@ -7600,7 +7837,7 @@ async function _onFaceScanComplete() {
             }
         }
 
-        // ── Step 3: Truly new user — create profile ──
+        // ── Step 3: Truly new user — create profile with initial multi-frame exemplars ──
         console.log('[FaceID] No match found. Registering as new person.');
         const newFaceUserId = 'u-face-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
         _safeLocalSet('piktalk_face_userid', newFaceUserId);
@@ -7614,9 +7851,10 @@ async function _onFaceScanComplete() {
         saveBiometrics(null, faceScanVideoEl);
 
         if (descriptor) {
-            _safeLocalSet('piktalk_face_descriptor', JSON.stringify(Array.from(descriptor)));
-            saveUserInDatabase(newFaceUserId, descriptor, '', myProfilePic || null);
-            _syncFaceToServer(newFaceUserId, descriptor, '', myProfilePic || null);
+            const { centroid, gallery } = _saveAndCollectGallery(newFaceUserId, scanArrays, '', myProfilePic || null);
+            const activeDesc = centroid || descriptor;
+            _safeLocalSet('piktalk_face_descriptor', JSON.stringify(Array.from(activeDesc)));
+            _syncFaceToServer(newFaceUserId, activeDesc, '', myProfilePic || null, gallery);
         }
         handleScanSuccess('Biometrics Registered!');
         _reScanOriginUserId = null;
@@ -7627,8 +7865,8 @@ async function _onFaceScanComplete() {
     }
 }
 
-// Push a face descriptor + metadata to the server face registry
-async function _syncFaceToServer(faceUserId, descriptor, nickname, profilePic) {
+// Push a face centroid + compact multi-pose gallery to the server face registry
+async function _syncFaceToServer(faceUserId, descriptor, nickname, profilePic, descriptors = null) {
     try {
         await fetch('/api/face/register', {
             method: 'POST',
@@ -7636,6 +7874,7 @@ async function _syncFaceToServer(faceUserId, descriptor, nickname, profilePic) {
             body: JSON.stringify({
                 faceUserId,
                 descriptor: Array.from(descriptor),
+                descriptors: Array.isArray(descriptors) ? descriptors.slice(0, FACE_MAX_EXEMPLARS) : undefined,
                 nickname: nickname || '',
                 profilePic: profilePic || null
             })
@@ -7768,6 +8007,7 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
     faceMotionSum       = 0;
     faceCapturedDescriptor = null;
     _descriptorSamples     = [];
+    _descriptorSampleWeights = [];
     _descriptorExtracting  = false;
     _lastOverlayTick       = 0;
     _lastOverlayPct        = -1;
@@ -8416,9 +8656,22 @@ function removeFaceCredentials() {
     if (confirm("Are you sure you want to remove your Face ID profile? This will delete your stored biometrics and nickname.")) {
         localStorage.removeItem('piktalk_face_descriptor');  // new neural-net key
         localStorage.removeItem('piktalk_face_signature');   // legacy key
-        // Remove the per-face profile too
+        // Remove the per-face profile and local/server biometric entry too
         const faceId = localStorage.getItem('piktalk_face_userid');
-        if (faceId) localStorage.removeItem(`piktalk_profile_${faceId}`);
+        if (faceId) {
+            localStorage.removeItem(`piktalk_profile_${faceId}`);
+            try {
+                const filtered = getRegisteredUsers().filter(u => u.faceUserId !== faceId);
+                _safeLocalSet('piktalk_users', JSON.stringify(filtered));
+            } catch(e) {}
+            try {
+                fetch('/api/face/delete', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ faceUserId: faceId })
+                }).catch(() => {});
+            } catch(e) {}
+        }
         localStorage.removeItem('piktalk_profile_guest');
         localStorage.removeItem('piktalk_face_userid');
         myNickname   = '';
