@@ -218,21 +218,7 @@ function addFastClickListener(element, handler) {
         element.classList.remove('touch-active');
     }, { passive: true });
 
-    element.addEventListener('mousedown', (e) => {
-        if (element.disabled || touchHandled || e.button !== 0) return;
-        element.classList.add('touch-active');
-    }, { passive: true });
-
-    element.addEventListener('mouseup', () => {
-        element.classList.remove('touch-active');
-    }, { passive: true });
-
-    element.addEventListener('mouseleave', () => {
-        element.classList.remove('touch-active');
-    }, { passive: true });
-
     element.addEventListener('click', (e) => {
-        element.classList.remove('touch-active');
         if (element.disabled) return;
         if (touchHandled) {
             e.preventDefault();
@@ -1612,6 +1598,7 @@ function setupEventListeners() {
     // Host room creation modal triggers with 0ms fast tap
     if (createRoomBtn) {
         addFastClickListener(createRoomBtn, () => {
+            loadFaceModels();
             const randomID = Math.random().toString(36).substring(2, 9);
             if (createRoomIdInput) createRoomIdInput.value = randomID;
             if (createRoomPasswordInput) createRoomPasswordInput.value = '';
@@ -6868,19 +6855,27 @@ async function loadFaceModels() {
         faceModelsLoaded = true;
         console.log('[FaceID] Models loaded ✓');
 
-        // Light non-blocking detector warmup (never stall UI startup thread with ResNet shader compile)
+        // Pre-warm all 3 model shaders (Tiny + Landmarks + ResNet) once in background so first scan has 0 shader compile stall
         if (!_modelsWarmupPromise) {
             _modelsWarmupPromise = Promise.race([
                 (async () => {
                     try {
                         const dummy = document.createElement('canvas');
-                        dummy.width = FACE_DETECT_SIZE;
-                        dummy.height = FACE_DETECT_SIZE;
-                        const dummyOpts = new faceapi.TinyFaceDetectorOptions({ inputSize: FACE_DETECT_SIZE, scoreThreshold: 0.5 });
+                        dummy.width = FACE_DESC_SIZE;
+                        dummy.height = FACE_DESC_SIZE;
+                        const dummyOpts = new faceapi.TinyFaceDetectorOptions({ inputSize: FACE_DESC_SIZE, scoreThreshold: 0.5 });
                         await faceapi.detectSingleFace(dummy, dummyOpts);
+                        if (!_isMobileUA()) {
+                            const lmCanvas = document.createElement('canvas');
+                            lmCanvas.width = 112; lmCanvas.height = 112;
+                            await faceapi.nets.faceLandmark68Net.detectLandmarks(lmCanvas).catch(() => {});
+                            const descCanvas = document.createElement('canvas');
+                            descCanvas.width = 150; descCanvas.height = 150;
+                            await faceapi.computeFaceDescriptor(descCanvas).catch(() => {});
+                        }
                     } catch(w) {}
                 })(),
-                new Promise(res => setTimeout(res, 1500))
+                new Promise(res => setTimeout(res, 1800))
             ]);
         }
     } catch (e) {
@@ -9133,21 +9128,25 @@ document.addEventListener('DOMContentLoaded', () => {
     _initSettingsEnhancements();
 });
 
-// Idle background preload of face AI models (runs after load & idle so home buttons stay instant)
+// Background preload of face AI models (eager on PC, idle-friendly on mobile)
 (function _idleFacePreload() {
     const doPreload = () => {
         if (typeof loadFaceModels === 'function') loadFaceModels();
     };
-    const scheduleIdle = () => {
-        if ('requestIdleCallback' in window) {
-            requestIdleCallback(doPreload, { timeout: 3500 });
+    const isMob = (typeof _isMobileUA === 'function') && _isMobileUA();
+    const startWhenReady = () => {
+        if (!isMob) {
+            // PC: kick off model download + WebGL shader pre-compilation immediately
+            setTimeout(doPreload, 40);
+        } else if ('requestIdleCallback' in window) {
+            requestIdleCallback(doPreload, { timeout: 2500 });
         } else {
-            setTimeout(doPreload, 1500);
+            setTimeout(doPreload, 1000);
         }
     };
-    if (document.readyState === 'complete') {
-        scheduleIdle();
+    if (document.readyState !== 'loading') {
+        startWhenReady();
     } else {
-        window.addEventListener('load', scheduleIdle, { once: true });
+        document.addEventListener('DOMContentLoaded', startWhenReady, { once: true });
     }
 })();
