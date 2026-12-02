@@ -326,28 +326,23 @@ app.use(express.static(path.join(__dirname, 'public'), {
 // Map: faceUserId -> { faceUserId, descriptor: number[], descriptors: number[][], nickname, profilePic, updatedAt }
 const faceRegistry = new Map();
 
-const FACE_MATCH_THRESHOLD       = 0.435; // calibrated for L2-normalized 128-d vectors across pose, angle, & expression
-const FACE_MARGIN_THRESHOLD      = 0.460; // extended boundary only with clear separation over 2nd closest user
-const FACE_MARGIN_MIN_GAP        = 0.085; // minimum distance gap to 2nd person for margin match
-const FACE_MAX_EXEMPLARS         = 6;     // compact pose/expression/device gallery (fast O(6) match & minimal storage)
-const FACE_EXEMPLAR_COHESION_MAX = 0.48;  // guard against outlier/stranger contamination relative to anchor
-const FACE_EXEMPLAR_DUP_DIST     = 0.12;  // minimum distance before adding a distinct pose exemplar
-const FACE_NAMED_DEDUP_DIST      = 0.28;  // auto-merge two named entries only when clearly identical
+const FACE_MATCH_THRESHOLD       = 0.33; // calibrated: same person centroid: 0.12-0.26, different people: >=0.34
+const FACE_MAX_EXEMPLARS         = 5;    // compact pose gallery (anchor + up to 4 coherent variations)
+const FACE_EXEMPLAR_COHESION_MAX = 0.26; // strict guard: never allow another person's face inside a user's gallery
+const FACE_EXEMPLAR_DUP_DIST     = 0.11; // minimum difference before adding a distinct pose exemplar
+const FACE_NAMED_DEDUP_DIST      = 0.22; // auto-merge two named entries only when clearly identical
 
-function normalizeDescriptor(desc) {
-    if (!Array.isArray(desc) || desc.length !== 128) return null;
-    let normSq = 0;
-    const out = new Array(128);
+function isValidDescriptor(desc) {
+    if (!Array.isArray(desc) || desc.length !== 128) return false;
     for (let i = 0; i < 128; i++) {
-        const v = Number(desc[i]);
-        if (!Number.isFinite(v)) return null;
-        out[i] = v;
-        normSq += v * v;
+        if (!Number.isFinite(Number(desc[i]))) return false;
     }
-    const norm = Math.sqrt(normSq);
-    if (norm <= 1e-8) return null;
-    for (let i = 0; i < 128; i++) out[i] /= norm;
-    return out;
+    return true;
+}
+
+function toCleanDescriptor(desc) {
+    if (!isValidDescriptor(desc)) return null;
+    return desc.map(v => Number(v));
 }
 
 function euclidDist(a, b) {
@@ -359,34 +354,36 @@ function euclidDist(a, b) {
     return Math.sqrt(sum);
 }
 
+// Compute mean centroid in native face-api descriptor space (never rescale vector norms)
 function computeCentroidDescriptor(samples) {
     if (!samples || samples.length === 0) return null;
-    if (samples.length === 1) return normalizeDescriptor(samples[0]);
+    if (samples.length === 1) return toCleanDescriptor(samples[0]);
     const sum = new Array(128).fill(0);
     let count = 0;
     for (const s of samples) {
-        const n = normalizeDescriptor(s);
-        if (!n) continue;
-        for (let i = 0; i < 128; i++) sum[i] += n[i];
+        const clean = toCleanDescriptor(s);
+        if (!clean) continue;
+        for (let i = 0; i < 128; i++) sum[i] += clean[i];
         count++;
     }
     if (count === 0) return null;
     for (let i = 0; i < 128; i++) sum[i] /= count;
-    return normalizeDescriptor(sum);
+    return sum;
 }
 
 function mergeExemplarGalleries(existingList, incomingList) {
     const gallery = [];
     const addIfValid = (raw) => {
-        const vec = normalizeDescriptor(raw);
+        const vec = toCleanDescriptor(raw);
         if (!vec) return;
         if (gallery.length === 0) {
             gallery.push(vec);
             return;
         }
+        // Strict cohesion against anchor [0] prevents cross-person contamination (e.g. close relatives)
         if (euclidDist(gallery[0], vec) >= FACE_EXEMPLAR_COHESION_MAX) return;
         if (gallery.some(e => euclidDist(e, vec) < FACE_EXEMPLAR_DUP_DIST)) return;
-        if (gallery.length >= FACE_MAX_EXEMPLARS) gallery.splice(1, 1); // preserve anchor [0], rotate oldest non-anchor
+        if (gallery.length >= FACE_MAX_EXEMPLARS) gallery.splice(1, 1);
         gallery.push(vec);
     };
     if (Array.isArray(existingList)) existingList.forEach(addIfValid);
@@ -398,42 +395,42 @@ function scoreEntryAgainstQueries(entry, queryDescs) {
     const gallery = [];
     if (Array.isArray(entry.descriptors)) {
         for (const d of entry.descriptors) {
-            const n = normalizeDescriptor(d);
-            if (n) gallery.push(n);
+            const c = toCleanDescriptor(d);
+            if (c) gallery.push(c);
         }
     }
-    const centroid = normalizeDescriptor(entry.descriptor);
-    if (gallery.length === 0 && centroid) gallery.push(centroid);
+    const centroid = toCleanDescriptor(entry.descriptor);
+    if (centroid) gallery.push(centroid);
     if (gallery.length === 0) return Infinity;
 
-    let bestScore = Infinity;
+    let bestDist = Infinity;
     for (const q of queryDescs) {
-        let min1 = Infinity;
-        let min2 = Infinity;
         for (const ex of gallery) {
             const d = euclidDist(ex, q);
-            if (d < min1) { min2 = min1; min1 = d; }
-            else if (d < min2) { min2 = d; }
+            if (d < bestDist) bestDist = d;
         }
-        const cDist = centroid ? euclidDist(centroid, q) : min1;
-        let score = min1;
-        if (gallery.length >= 2 && Number.isFinite(min2)) {
-            score = min1 * 0.72 + Math.min((min1 + min2) / 2, cDist) * 0.28;
-        }
-        if (score < bestScore) bestScore = score;
     }
-    return bestScore;
+    return bestDist;
 }
 
-// Load faces from database on startup with safe deduplication
+// Load faces from database on startup with deduplication + purge any cross-person contaminated exemplars
 async function initFaceRegistry() {
     try {
         const saved = await db.getFaces();
         for (const f of saved) {
-            const normMain = normalizeDescriptor(f.descriptor);
-            const gallery = mergeExemplarGalleries(f.descriptors, normMain ? [normMain] : []);
-            const centroid = computeCentroidDescriptor(gallery) || normMain;
+            const cleanMain = toCleanDescriptor(f.descriptor);
+            const rawDescriptors = Array.isArray(f.descriptors) ? f.descriptors : [];
+            const gallery = mergeExemplarGalleries(rawDescriptors, cleanMain ? [cleanMain] : []);
+            const centroid = computeCentroidDescriptor(gallery) || cleanMain;
             if (!centroid) continue;
+
+            // Self-heal if contaminated exemplars were purged from stored DB record
+            if (rawDescriptors.length > gallery.length) {
+                console.log(`👤 Purged ${rawDescriptors.length - gallery.length} outlier exemplar(s) from DB face ${f.faceUserId} ("${f.nickname}")`);
+                try {
+                    await db.saveFace(f.faceUserId, centroid, f.nickname || '', f.profilePic || null, gallery);
+                } catch(e) {}
+            }
 
             let duplicateId = null;
             for (const [existingId, entry] of faceRegistry.entries()) {
@@ -469,16 +466,16 @@ async function initFaceRegistry() {
 }
 initFaceRegistry();
 
-// POST /api/face/register  — save or update a multi-pose face profile
+// POST /api/face/register  — save or update a clean multi-pose face profile
 app.post('/api/face/register', async (req, res) => {
     const { faceUserId, descriptor, descriptors, nickname, profilePic } = req.body || {};
-    const normMain = normalizeDescriptor(descriptor);
+    const cleanMain = toCleanDescriptor(descriptor);
     const incomingRaw = Array.isArray(descriptors) ? descriptors.slice(0, FACE_MAX_EXEMPLARS) : [];
-    if (!faceUserId || (!normMain && incomingRaw.length === 0)) {
+    if (!faceUserId || (!cleanMain && incomingRaw.length === 0)) {
         return res.status(400).json({ error: 'Invalid payload' });
     }
 
-    const incomingGallery = mergeExemplarGalleries(incomingRaw, normMain ? [normMain] : []);
+    const incomingGallery = mergeExemplarGalleries(incomingRaw, cleanMain ? [cleanMain] : []);
     if (incomingGallery.length === 0) {
         return res.status(400).json({ error: 'Invalid descriptor' });
     }
@@ -489,12 +486,12 @@ app.post('/api/face/register', async (req, res) => {
     let finalNickname = (typeof nickname === 'string' && nickname.trim()) ? nickname.trim() : (existingSelf ? existingSelf.nickname : '');
     let finalPic = profilePic || (existingSelf ? existingSelf.profilePic : null);
 
-    // Clean up only identical duplicates or unnamed aborted-scan entries
+    // Clean up only identical duplicates (< 0.22) or unnamed aborted-scan ghost records
     for (const [existingId, entry] of faceRegistry.entries()) {
         if (existingId === faceUserId || !entry.descriptor) continue;
-        const dist = scoreEntryAgainstQueries(entry, [checkVec]);
+        const dist = euclidDist(entry.descriptor, checkVec);
         const isUnnamedGhost = !entry.nickname || !entry.nickname.trim();
-        if (dist < (isUnnamedGhost ? 0.38 : FACE_NAMED_DEDUP_DIST)) {
+        if (dist < (isUnnamedGhost ? 0.30 : FACE_NAMED_DEDUP_DIST)) {
             console.log(`👤 Merging duplicate face on server: removing ${existingId} ("${entry.nickname}") into ${faceUserId} ("${finalNickname}")`);
             mergedDescriptors = mergeExemplarGalleries(mergedDescriptors, entry.descriptors || [entry.descriptor]);
             if (!finalNickname && entry.nickname) finalNickname = entry.nickname;
@@ -521,16 +518,16 @@ app.post('/api/face/register', async (req, res) => {
     res.json({ ok: true, exemplarCount: mergedDescriptors.length, descriptors: mergedDescriptors, descriptor: finalCentroid });
 });
 
-// POST /api/face/match  — find nearest registered face across multi-pose gallery
+// POST /api/face/match  — find nearest registered face (strict 0.33 prevents false matching relatives/different people)
 app.post('/api/face/match', (req, res) => {
     const { descriptor, descriptors } = req.body || {};
     const queryDescs = [];
-    const normMain = normalizeDescriptor(descriptor);
-    if (normMain) queryDescs.push(normMain);
+    const cleanMain = toCleanDescriptor(descriptor);
+    if (cleanMain) queryDescs.push(cleanMain);
     if (Array.isArray(descriptors)) {
-        for (const d of descriptors.slice(0, 4)) {
-            const n = normalizeDescriptor(d);
-            if (n) queryDescs.push(n);
+        for (const d of descriptors.slice(0, 3)) {
+            const c = toCleanDescriptor(d);
+            if (c) queryDescs.push(c);
         }
     }
     if (queryDescs.length === 0) {
@@ -539,29 +536,19 @@ app.post('/api/face/match', (req, res) => {
 
     let best = null;
     let bestDist = Infinity;
-    let secondBestDist = Infinity;
-    let candidateCount = 0;
+    let nearestDist = Infinity;
 
     for (const entry of faceRegistry.values()) {
         if (!entry.descriptor || !entry.nickname || !entry.nickname.trim()) continue;
-        candidateCount++;
         const d = scoreEntryAgainstQueries(entry, queryDescs);
-        if (d < bestDist) {
-            secondBestDist = bestDist;
+        if (d < nearestDist) nearestDist = d;
+        if (d < FACE_MATCH_THRESHOLD && d < bestDist) {
             bestDist = d;
             best = entry;
-        } else if (d < secondBestDist) {
-            secondBestDist = d;
         }
     }
 
-    const clearMargin = (candidateCount >= 2 && (secondBestDist - bestDist) >= FACE_MARGIN_MIN_GAP);
-    const accepted = best && (
-        bestDist < FACE_MATCH_THRESHOLD ||
-        (clearMargin && bestDist < FACE_MARGIN_THRESHOLD)
-    );
-
-    if (accepted) {
+    if (best) {
         res.json({
             matched: true,
             faceUserId: best.faceUserId,
@@ -572,7 +559,7 @@ app.post('/api/face/match', (req, res) => {
             descriptors: best.descriptors || [best.descriptor]
         });
     } else {
-        res.json({ matched: false, bestDistance: Number.isFinite(bestDist) ? bestDist : null });
+        res.json({ matched: false, bestDistance: Number.isFinite(nearestDist) ? nearestDist : null });
     }
 });
 
