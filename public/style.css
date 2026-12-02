@@ -132,17 +132,13 @@ body {
 .animated-bg::after {
     content: '';
     position: absolute;
-    top: -50%;
-    left: -50%;
-    width: 200%;
-    height: 200%;
+    top: -25%;
+    left: -25%;
+    width: 150%;
+    height: 150%;
     background: radial-gradient(circle at 30% 30%, rgba(99, 102, 241, 0.1) 0%, transparent 50%),
                 radial-gradient(circle at 70% 70%, rgba(16, 185, 129, 0.1) 0%, transparent 50%);
-    animation: rotate 25s linear infinite;
-    will-change: transform;
-    transform: translate3d(0, 0, 0);
-    backface-visibility: hidden;
-    -webkit-backface-visibility: hidden;
+    pointer-events: none;
 }
 
 @keyframes rotate {
@@ -200,11 +196,8 @@ body.light-mode .animated-bg::after {
     font-size: 8rem;
     color: rgba(255, 255, 255, 0.15);
     z-index: -1;
-    filter: blur(1px);
-    /* Use only GPU-compositable properties in transition */
-    transition: opacity 0.5s ease, transform 0.5s ease;
-    animation: floatMoon 10s ease-in-out infinite;
-    will-change: transform;
+    transition: opacity 0.25s ease, transform 0.25s ease;
+    pointer-events: none;
 }
 
 body.light-mode .bg-moon {
@@ -453,7 +446,7 @@ body.light-mode .bg-moon {
     border: none;
     font-weight: 600;
     cursor: pointer;
-    transition: transform 0.12s cubic-bezier(0.2, 0, 0, 1), background-color 0.15s ease, box-shadow 0.15s ease, opacity 0.15s ease;
+    transition: transform 0.05s cubic-bezier(0.2, 0, 0, 1), background-color 0.06s ease, opacity 0.06s ease;
     display: inline-flex;
     align-items: center;
     gap: 8px;
@@ -472,9 +465,9 @@ body.light-mode .bg-moon {
 
 .btn:active, .btn-icon:active, button:active, .btn-primary:active, .btn-secondary:active, .btn-danger:active, .editor-tool-btn:active, .btn-text-danger:active, .history-room-clear:active,
 .btn.touch-active, .btn-icon.touch-active, button.touch-active, .btn-primary.touch-active, .btn-secondary.touch-active, .btn-danger.touch-active, .editor-tool-btn.touch-active, .btn-text-danger.touch-active, .history-room-clear.touch-active {
-    transform: scale(0.95) translateY(0) !important;
-    filter: brightness(0.92);
-    transition: transform 0.04s cubic-bezier(0.2, 0, 0, 1) !important;
+    transform: scale(0.96) translateY(0) !important;
+    opacity: 0.92;
+    transition: transform 0.02s cubic-bezier(0.2, 0, 0, 1) !important;
 }
 
 .btn-large {
@@ -565,7 +558,7 @@ body.light-mode .bg-moon {
     display: flex;
     align-items: center;
     justify-content: center;
-    transition: background-color 0.2s ease, transform 0.2s ease, border-color 0.2s ease;
+    transition: background-color 0.06s ease, transform 0.06s ease, border-color 0.06s ease;
     font-size: 1.2rem;
 }
 
