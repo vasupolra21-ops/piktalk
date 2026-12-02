@@ -218,21 +218,7 @@ function addFastClickListener(element, handler) {
         element.classList.remove('touch-active');
     }, { passive: true });
 
-    element.addEventListener('mousedown', (e) => {
-        if (element.disabled || touchHandled || e.button !== 0) return;
-        element.classList.add('touch-active');
-    }, { passive: true });
-
-    element.addEventListener('mouseup', () => {
-        element.classList.remove('touch-active');
-    }, { passive: true });
-
-    element.addEventListener('mouseleave', () => {
-        element.classList.remove('touch-active');
-    }, { passive: true });
-
     element.addEventListener('click', (e) => {
-        element.classList.remove('touch-active');
         if (element.disabled) return;
         if (touchHandled) {
             e.preventDefault();
@@ -1582,7 +1568,7 @@ function setupEventListeners() {
             }
             if (faceScanDetailEl) faceScanDetailEl.textContent = 'Hold steady for a moment';
             stopFaceScanFlow();
-            startFaceScanFlow(wasSettings, wasReScan);
+            setTimeout(() => startFaceScanFlow(wasSettings, wasReScan), 120);
         });
     }
 
@@ -1601,7 +1587,7 @@ function setupEventListeners() {
                 faceScanStatusEl.innerHTML = '<i class="fas fa-camera"></i> Align face in camera frame...';
             }
             stopFaceScanFlow();
-            startFaceScanFlow(true, false);
+            setTimeout(() => startFaceScanFlow(true, false), 120);
         });
     }
 
@@ -1612,6 +1598,7 @@ function setupEventListeners() {
     // Host room creation modal triggers with 0ms fast tap
     if (createRoomBtn) {
         addFastClickListener(createRoomBtn, () => {
+            loadFaceModels();
             const randomID = Math.random().toString(36).substring(2, 9);
             if (createRoomIdInput) createRoomIdInput.value = randomID;
             if (createRoomPasswordInput) createRoomPasswordInput.value = '';
@@ -1632,6 +1619,7 @@ function setupEventListeners() {
 
     if (confirmCreateRoomBtn) {
         addFastClickListener(confirmCreateRoomBtn, () => {
+            loadFaceModels();
             let roomID = createRoomIdInput.value.trim();
             if (!roomID) {
                 roomID = Math.random().toString(36).substring(2, 9);
@@ -1661,6 +1649,7 @@ function setupEventListeners() {
     // Enter Room ID on home screen with fast tap
     if (joinRoomBtn) {
         addFastClickListener(joinRoomBtn, () => {
+            loadFaceModels();
             const roomID = joinRoomInput.value.trim();
             if (roomID) {
                 ensureSocketLive();
@@ -6866,19 +6855,27 @@ async function loadFaceModels() {
         faceModelsLoaded = true;
         console.log('[FaceID] Models loaded ✓');
 
-        // Light non-blocking detector pre-warm (avoid compiling heavy ResNet shaders on UI startup thread)
+        // Pre-warm all 3 model shaders (Tiny + Landmarks + ResNet) once in background so first scan has 0 shader compile stall
         if (!_modelsWarmupPromise) {
             _modelsWarmupPromise = Promise.race([
                 (async () => {
                     try {
                         const dummy = document.createElement('canvas');
-                        dummy.width = FACE_DETECT_SIZE;
-                        dummy.height = FACE_DETECT_SIZE;
-                        const dummyOpts = new faceapi.TinyFaceDetectorOptions({ inputSize: FACE_DETECT_SIZE, scoreThreshold: 0.5 });
+                        dummy.width = FACE_DESC_SIZE;
+                        dummy.height = FACE_DESC_SIZE;
+                        const dummyOpts = new faceapi.TinyFaceDetectorOptions({ inputSize: FACE_DESC_SIZE, scoreThreshold: 0.5 });
                         await faceapi.detectSingleFace(dummy, dummyOpts);
+                        if (!_isMobileUA()) {
+                            const lmCanvas = document.createElement('canvas');
+                            lmCanvas.width = 112; lmCanvas.height = 112;
+                            await faceapi.nets.faceLandmark68Net.detectLandmarks(lmCanvas).catch(() => {});
+                            const descCanvas = document.createElement('canvas');
+                            descCanvas.width = 150; descCanvas.height = 150;
+                            await faceapi.computeFaceDescriptor(descCanvas).catch(() => {});
+                        }
                     } catch(w) {}
                 })(),
-                new Promise(res => setTimeout(res, 1500))
+                new Promise(res => setTimeout(res, 1800))
             ]);
         }
     } catch (e) {
@@ -6920,37 +6917,25 @@ function _ensureCanvas2d(isRoi, targetSize) {
     return { canvas: _downscaleCanvas, ctx: _downscaleCtx };
 }
 
-const MOBILE_NORMAL_CAM_ZOOM = 1.34; // locked single user-friendly normal selfie angle on mobile
-
-// Fit camera frame (normal-cropped on mobile, full frame on PC/fallback) cleanly inside targetSize x targetSize
-function getLetterboxedDetectionCanvas(video, targetSize = FACE_DETECT_SIZE, cropFactorOverride = null) {
+// Letterbox full camera frame inside targetSize x targetSize so off-center/tilted heads never clip
+function getLetterboxedDetectionCanvas(video, targetSize = FACE_DETECT_SIZE) {
     if (!video || video.readyState < 2) return null;
     const vw = video.videoWidth || 0;
     const vh = video.videoHeight || 0;
     if (vw <= 0 || vh <= 0) return null;
 
-    const isMob = _isMobileUA() || window.innerWidth <= 768;
-    const cropFactor = (cropFactorOverride !== null)
-        ? cropFactorOverride
-        : (isMob ? (1 / MOBILE_NORMAL_CAM_ZOOM) : 1.0);
-
-    const srcW = vw * cropFactor;
-    const srcH = vh * cropFactor;
-    const srcX = (vw - srcW) / 2;
-    const srcY = (vh - srcH) / 2;
-
     const { canvas, ctx } = _ensureCanvas2d(false, targetSize);
-    const scale = targetSize / Math.max(srcW, srcH);
-    const dw = srcW * scale;
-    const dh = srcH * scale;
+    const scale = targetSize / Math.max(vw, vh);
+    const dw = vw * scale;
+    const dh = vh * scale;
     const dx = (targetSize - dw) / 2;
     const dy = (targetSize - dh) / 2;
 
     try {
         ctx.fillStyle = '#0f172a';
         ctx.fillRect(0, 0, targetSize, targetSize);
-        ctx.drawImage(video, srcX, srcY, srcW, srcH, dx, dy, dw, dh);
-        return { canvas, scale, dx, dy, vw, vh, srcX, srcY, targetSize };
+        ctx.drawImage(video, 0, 0, vw, vh, dx, dy, dw, dh);
+        return { canvas, scale, dx, dy, vw, vh, targetSize };
     } catch(e) {
         return null;
     }
@@ -6963,9 +6948,9 @@ function getDownscaledDetectionCanvas(video, targetSize = FACE_DETECT_SIZE) {
 
 // Conditional full-res padded ROI zoom (runs only when user's face is small/far in frame)
 function _cropFaceRoiCanvas(video, box, meta, outSize) {
-    const { vw, vh, scale, dx: mapDx, dy: mapDy, srcX = 0, srcY = 0 } = meta;
-    const vx = srcX + (box.x - mapDx) / scale;
-    const vy = srcY + (box.y - mapDy) / scale;
+    const { vw, vh, scale, dx: mapDx, dy: mapDy } = meta;
+    const vx = (box.x - mapDx) / scale;
+    const vy = (box.y - mapDy) / scale;
     const vBoxW = box.width / scale;
     const vBoxH = box.height / scale;
     if (vBoxW <= 8 || vBoxH <= 8) return null;
@@ -7042,9 +7027,9 @@ async function extractFaceDescriptor(video) {
         let det = await faceapi.detectSingleFace(meta.canvas, opts).withFaceLandmarks().withFaceDescriptor();
 
         if (!det) {
-            // Fast 160 fallback locate across full sensor frame when face is very close or steeply angled
+            // Fast 160 fallback locate when face is angled or lower contrast
             const lowOpts = new faceapi.TinyFaceDetectorOptions({ inputSize: FACE_DETECT_SIZE, scoreThreshold: 0.20 });
-            const fastMeta = getLetterboxedDetectionCanvas(video, FACE_DETECT_SIZE, 1.0);
+            const fastMeta = getLetterboxedDetectionCanvas(video, FACE_DETECT_SIZE);
             const rough = fastMeta ? await faceapi.detectSingleFace(fastMeta.canvas, lowOpts) : null;
             if (rough && rough.box) {
                 const zoomCanvas = _cropFaceRoiCanvas(video, rough.box, fastMeta, inputSize);
@@ -7901,9 +7886,7 @@ function saveBiometrics(signature, video) {
         
         const vw = video.videoWidth || 0;
         const vh = video.videoHeight || 0;
-        const isMob = _isMobileUA() || window.innerWidth <= 768;
-        const baseSize = Math.min(vw || 300, vh || 300) || 300;
-        const size = isMob ? (baseSize / MOBILE_NORMAL_CAM_ZOOM) : baseSize;
+        const size = Math.min(vw || 300, vh || 300) || 300;
         const sx = ((vw || 300) - size) / 2;
         const sy = ((vh || 300) - size) / 2;
         
@@ -7964,8 +7947,28 @@ function saveBiometrics(signature, video) {
 let _zoomLockInterval = null;
 
 function enforceCameraZoom(stream) {
-    // Keep camera hardware completely untouched after open so the FOV stays 100% locked in one angle with zero jump
-    return Promise.resolve(false);
+    if (!stream) return;
+    const track = stream.getVideoTracks()[0];
+    if (!track) return;
+
+    const applyZoomConstraint = () => {
+        try {
+            if (track && track.readyState === 'live' && track.getCapabilities && track.applyConstraints) {
+                const caps = track.getCapabilities();
+                if (caps && caps.zoom) {
+                    const minZoom = (typeof caps.zoom.min === 'number') ? caps.zoom.min : 1;
+                    track.applyConstraints({ advanced: [{ zoom: minZoom }] }).catch(() => {});
+                }
+            }
+        } catch(e) {}
+    };
+
+    applyZoomConstraint();
+    setTimeout(applyZoomConstraint, 150);
+
+    try {
+        track.onunmute = () => applyZoomConstraint();
+    } catch(e) {}
 }
 
 // Open camera stream and kick off scan loops
@@ -7973,6 +7976,7 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
     const hadActiveStream = !!faceScanStream;
     stopFaceScanFlow();
     const myGen = ++_faceScanGen;
+    loadFaceModels();
 
     faceScanIsSettings = isSettings;
     faceScanIsReScan   = isReScan;
@@ -8024,8 +8028,26 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
 
     if (!faceScanVideoEl) return;
 
-    const isMob = _isMobileUA();
-    const useMobileNormalAngle = isMob || window.innerWidth <= 768;
+    const scanner = faceScanVideoEl.closest('.circular-scanner');
+    if (scanner) { scanner.className = 'circular-scanner scanning'; scanner.style.borderColor = ''; }
+
+    if (faceScanStatusEl) {
+        faceScanStatusEl.className = 'face-status';
+        faceScanStatusEl.innerHTML = '<i class="fas fa-circle-notch fa-spin"></i> <span class="scan-status-text">Starting Camera...</span>';
+    }
+    const initialBar = document.getElementById(isSettings ? 'settings-scan-progress-bar' : 'scan-progress-bar');
+    if (initialBar) initialBar.style.width = '0%';
+
+    // Hide face-not-found overlay
+    const faceNotFoundEl = document.getElementById(faceScanIsSettings ? 'settings-face-not-found' : 'face-not-found');
+    if (faceNotFoundEl) faceNotFoundEl.classList.add('hidden');
+
+    if (faceScanVideoEl) {
+        faceScanVideoEl.style.display = 'block';
+        faceScanVideoEl.style.visibility = 'visible';
+        faceScanVideoEl.style.opacity = '1';
+        faceScanVideoEl.classList.remove('ready');
+    }
 
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         if (faceScanStatusEl) {
@@ -8035,12 +8057,13 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
         return;
     }
 
-    // Dispatch camera open IMMEDIATELY before any UI DOM churn or AI model loading (no dynamic zoom mutation)
+    const isMob = _isMobileUA();
     const videoConstraints = isMob
-        ? { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }
-        : { width: { ideal: 640 }, height: { ideal: 480 } };
+        ? { facingMode: 'user', width: { ideal: 480 }, height: { ideal: 480 } }
+        : { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } };
 
     const acquireStream = async () => {
+        // Give mobile camera hardware 70ms to release previous stream if needed; desktop releases synchronously
         if (hadActiveStream && isMob) await new Promise(res => setTimeout(res, 70));
         if (!faceScanActive || myGen !== _faceScanGen) return null;
 
@@ -8049,18 +8072,8 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
             new Promise((_, rej) => setTimeout(() => rej(new Error('Camera timeout')), ms))
         ]);
 
-        if (!isMob) {
-            // Desktop: fast-fail 1.8s on 640x480 and fall straight back to native { video: true }
-            try {
-                return await withTimeout(navigator.mediaDevices.getUserMedia({ video: videoConstraints }), 1800);
-            } catch (e1) {
-                if (!faceScanActive || myGen !== _faceScanGen) return null;
-                return await withTimeout(navigator.mediaDevices.getUserMedia({ video: true }), 4000);
-            }
-        }
-
         try {
-            return await withTimeout(navigator.mediaDevices.getUserMedia({ video: videoConstraints }), 4000);
+            return await withTimeout(navigator.mediaDevices.getUserMedia({ video: videoConstraints }), 4500);
         } catch (e1) {
             if (!faceScanActive || myGen !== _faceScanGen) return null;
             try {
@@ -8072,42 +8085,7 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
         }
     };
 
-    const streamPromise = acquireStream();
-
-    // Load models concurrently while hardware camera wakes up
-    loadFaceModels();
-
-    const scanner = faceScanVideoEl.closest('.circular-scanner');
-    if (scanner) { scanner.className = 'circular-scanner scanning'; scanner.style.borderColor = ''; }
-
-    if (faceScanStatusEl) {
-        faceScanStatusEl.className = 'face-status';
-        faceScanStatusEl.innerHTML = '<i class="fas fa-circle-notch fa-spin"></i> <span class="scan-status-text">Starting Camera...</span>';
-    }
-    const initialBar = document.getElementById(isSettings ? 'settings-scan-progress-bar' : 'scan-progress-bar');
-    if (initialBar) initialBar.style.width = '0%';
-
-    const faceNotFoundEl = document.getElementById(faceScanIsSettings ? 'settings-face-not-found' : 'face-not-found');
-    if (faceNotFoundEl) faceNotFoundEl.classList.add('hidden');
-
-    if (faceScanVideoEl) {
-        if (useMobileNormalAngle) {
-            faceScanVideoEl.classList.add('mobile-normal-angle');
-            const normalXform = `scaleX(-1) scale(${MOBILE_NORMAL_CAM_ZOOM})`;
-            faceScanVideoEl.style.transform = normalXform;
-            faceScanVideoEl.style.webkitTransform = normalXform;
-        } else {
-            faceScanVideoEl.classList.remove('mobile-normal-angle');
-            faceScanVideoEl.style.transform = 'scaleX(-1)';
-            faceScanVideoEl.style.webkitTransform = 'scaleX(-1)';
-        }
-        faceScanVideoEl.style.display = 'block';
-        faceScanVideoEl.style.visibility = 'visible';
-        faceScanVideoEl.style.opacity = useMobileNormalAngle ? '0' : '1';
-        faceScanVideoEl.classList.remove('ready');
-    }
-
-    streamPromise
+    acquireStream()
         .then(stream => {
             if (!stream || !faceScanActive || myGen !== _faceScanGen) {
                 if (stream) {
@@ -8116,16 +8094,9 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
                 return;
             }
             faceScanStream = stream;
+            enforceCameraZoom(stream);
 
             if (faceScanVideoEl) {
-                let previewRevealed = !useMobileNormalAngle;
-                const revealLockedPreview = () => {
-                    if (!faceScanActive || myGen !== _faceScanGen || !faceScanVideoEl || previewRevealed) return;
-                    previewRevealed = true;
-                    faceScanVideoEl.style.opacity = '1';
-                    faceScanVideoEl.classList.add('ready');
-                };
-
                 faceScanVideoEl.muted = true;
                 faceScanVideoEl.defaultMuted = true;
                 faceScanVideoEl.playsInline = true;
@@ -8136,14 +8107,18 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
                 faceScanVideoEl.srcObject = stream;
                 faceScanVideoEl.style.display = 'block';
                 faceScanVideoEl.style.visibility = 'visible';
+                faceScanVideoEl.style.opacity = '1';
+                faceScanVideoEl.classList.add('ready');
 
                 faceScanVideoEl.onloadedmetadata = () => {
                     if (myGen !== _faceScanGen) return;
+                    enforceCameraZoom(stream);
+                    if (faceScanVideoEl) {
+                        faceScanVideoEl.style.transform = 'scaleX(-1)';
+                        faceScanVideoEl.style.webkitTransform = 'scaleX(-1)';
+                    }
                     if (faceScanVideoEl && faceScanVideoEl.paused) {
                         try { faceScanVideoEl.play().catch(() => {}); } catch(e) {}
-                    }
-                    if (!useMobileNormalAngle || (faceScanVideoEl.readyState >= 2 && faceScanVideoEl.videoWidth > 0)) {
-                        requestAnimationFrame(revealLockedPreview);
                     }
                 };
 
@@ -8156,15 +8131,12 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
                 const startLoops = () => {
                     if (loopsStarted || !faceScanActive || myGen !== _faceScanGen) return;
                     loopsStarted = true;
-                    if (useMobileNormalAngle) {
-                        requestAnimationFrame(revealLockedPreview);
-                    } else {
-                        previewRevealed = true;
+                    if (faceScanVideoEl) {
                         faceScanVideoEl.style.opacity = '1';
                         faceScanVideoEl.classList.add('ready');
                     }
 
-                    const WARMUP_MS = isMob ? 20 : 0;
+                    const WARMUP_MS = isMob ? ((faceScanIsReScan || faceScanIsSettings) ? 50 : 35) : 0;
                     if (faceScanTimerId) clearTimeout(faceScanTimerId);
                     const beginScan = () => {
                         if (!faceScanActive || myGen !== _faceScanGen) return;
@@ -8259,7 +8231,6 @@ function stopFaceScanFlow() {
         faceScanVideoEl.onloadedmetadata = null;
         // NOTE: Do NOT call .pause() on iOS Safari — keep element autoplay-eligible for seamless re-scan!
         faceScanVideoEl.classList.remove('ready');
-        faceScanVideoEl.style.opacity = '0';
         try { faceScanVideoEl.srcObject = null; } catch(e) {}
     }
     const scanner = faceScanVideoEl ? faceScanVideoEl.closest('.circular-scanner') : null;
@@ -9157,21 +9128,25 @@ document.addEventListener('DOMContentLoaded', () => {
     _initSettingsEnhancements();
 });
 
-// Idle background preload of face AI models (runs only after load & idle so UI buttons never lag)
+// Background preload of face AI models (eager on PC, idle-friendly on mobile)
 (function _idleFacePreload() {
     const doPreload = () => {
         if (typeof loadFaceModels === 'function') loadFaceModels();
     };
-    const scheduleIdle = () => {
-        if ('requestIdleCallback' in window) {
-            requestIdleCallback(doPreload, { timeout: 3500 });
+    const isMob = (typeof _isMobileUA === 'function') && _isMobileUA();
+    const startWhenReady = () => {
+        if (!isMob) {
+            // PC: kick off model download + WebGL shader pre-compilation immediately
+            setTimeout(doPreload, 40);
+        } else if ('requestIdleCallback' in window) {
+            requestIdleCallback(doPreload, { timeout: 2500 });
         } else {
-            setTimeout(doPreload, 1500);
+            setTimeout(doPreload, 1000);
         }
     };
-    if (document.readyState === 'complete') {
-        scheduleIdle();
+    if (document.readyState !== 'loading') {
+        startWhenReady();
     } else {
-        window.addEventListener('load', scheduleIdle, { once: true });
+        document.addEventListener('DOMContentLoaded', startWhenReady, { once: true });
     }
 })();
