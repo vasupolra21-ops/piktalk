@@ -218,7 +218,21 @@ function addFastClickListener(element, handler) {
         element.classList.remove('touch-active');
     }, { passive: true });
 
+    element.addEventListener('mousedown', (e) => {
+        if (element.disabled || touchHandled || e.button !== 0) return;
+        element.classList.add('touch-active');
+    }, { passive: true });
+
+    element.addEventListener('mouseup', () => {
+        element.classList.remove('touch-active');
+    }, { passive: true });
+
+    element.addEventListener('mouseleave', () => {
+        element.classList.remove('touch-active');
+    }, { passive: true });
+
     element.addEventListener('click', (e) => {
+        element.classList.remove('touch-active');
         if (element.disabled) return;
         if (touchHandled) {
             e.preventDefault();
@@ -1568,7 +1582,7 @@ function setupEventListeners() {
             }
             if (faceScanDetailEl) faceScanDetailEl.textContent = 'Hold steady for a moment';
             stopFaceScanFlow();
-            setTimeout(() => startFaceScanFlow(wasSettings, wasReScan), 120);
+            startFaceScanFlow(wasSettings, wasReScan);
         });
     }
 
@@ -1587,7 +1601,7 @@ function setupEventListeners() {
                 faceScanStatusEl.innerHTML = '<i class="fas fa-camera"></i> Align face in camera frame...';
             }
             stopFaceScanFlow();
-            setTimeout(() => startFaceScanFlow(true, false), 120);
+            startFaceScanFlow(true, false);
         });
     }
 
@@ -1598,7 +1612,6 @@ function setupEventListeners() {
     // Host room creation modal triggers with 0ms fast tap
     if (createRoomBtn) {
         addFastClickListener(createRoomBtn, () => {
-            loadFaceModels();
             const randomID = Math.random().toString(36).substring(2, 9);
             if (createRoomIdInput) createRoomIdInput.value = randomID;
             if (createRoomPasswordInput) createRoomPasswordInput.value = '';
@@ -6855,27 +6868,19 @@ async function loadFaceModels() {
         faceModelsLoaded = true;
         console.log('[FaceID] Models loaded ✓');
 
-        // Pre-warm all 3 model shaders (Tiny + Landmarks + ResNet) once in background so first scan has 0 shader compile stall
+        // Light non-blocking detector pre-warm (avoid compiling heavy ResNet shaders on UI startup thread)
         if (!_modelsWarmupPromise) {
             _modelsWarmupPromise = Promise.race([
                 (async () => {
                     try {
                         const dummy = document.createElement('canvas');
-                        dummy.width = FACE_DESC_SIZE;
-                        dummy.height = FACE_DESC_SIZE;
-                        const dummyOpts = new faceapi.TinyFaceDetectorOptions({ inputSize: FACE_DESC_SIZE, scoreThreshold: 0.5 });
+                        dummy.width = FACE_DETECT_SIZE;
+                        dummy.height = FACE_DETECT_SIZE;
+                        const dummyOpts = new faceapi.TinyFaceDetectorOptions({ inputSize: FACE_DETECT_SIZE, scoreThreshold: 0.5 });
                         await faceapi.detectSingleFace(dummy, dummyOpts);
-                        if (!_isMobileUA()) {
-                            const lmCanvas = document.createElement('canvas');
-                            lmCanvas.width = 112; lmCanvas.height = 112;
-                            await faceapi.nets.faceLandmark68Net.detectLandmarks(lmCanvas).catch(() => {});
-                            const descCanvas = document.createElement('canvas');
-                            descCanvas.width = 150; descCanvas.height = 150;
-                            await faceapi.computeFaceDescriptor(descCanvas).catch(() => {});
-                        }
                     } catch(w) {}
                 })(),
-                new Promise(res => setTimeout(res, 1800))
+                new Promise(res => setTimeout(res, 1500))
             ]);
         }
     } catch (e) {
@@ -7961,9 +7966,9 @@ function saveBiometrics(signature, video) {
 let _zoomLockInterval = null;
 
 function enforceCameraZoom(stream) {
-    if (!stream) return;
+    if (!stream) return Promise.resolve();
     const track = stream.getVideoTracks()[0];
-    if (!track) return;
+    if (!track) return Promise.resolve();
 
     const applyZoomConstraint = () => {
         try {
@@ -7974,18 +7979,20 @@ function enforceCameraZoom(stream) {
                     const maxZ = (typeof caps.zoom.max === 'number') ? caps.zoom.max : 1;
                     // Clamp to normal 1.0x lens angle instead of dropping into <1.0 ultra-wide mode
                     const normalZoom = Math.min(maxZ, Math.max(minZ, 1.0));
-                    track.applyConstraints({ advanced: [{ zoom: normalZoom }] }).catch(() => {});
+                    return track.applyConstraints({ advanced: [{ zoom: normalZoom }] }).catch(() => {});
                 }
             }
         } catch(e) {}
+        return Promise.resolve();
     };
 
-    applyZoomConstraint();
-    setTimeout(applyZoomConstraint, 150);
+    const initialPromise = applyZoomConstraint();
+    setTimeout(applyZoomConstraint, 120);
 
     try {
         track.onunmute = () => applyZoomConstraint();
     } catch(e) {}
+    return initialPromise;
 }
 
 // Open camera stream and kick off scan loops
@@ -8059,10 +8066,24 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
     const faceNotFoundEl = document.getElementById(faceScanIsSettings ? 'settings-face-not-found' : 'face-not-found');
     if (faceNotFoundEl) faceNotFoundEl.classList.add('hidden');
 
+    const isMob = _isMobileUA();
+    const useMobileNormalAngle = isMob || window.innerWidth <= 768;
+
     if (faceScanVideoEl) {
+        // Pre-apply normal-angle transform BEFORE stream attaches, and keep hidden until zoom settles so no wide-angle flash occurs
+        if (useMobileNormalAngle) {
+            faceScanVideoEl.classList.add('mobile-normal-angle');
+            const normalXform = `scaleX(-1) scale(${MOBILE_NORMAL_CAM_ZOOM})`;
+            faceScanVideoEl.style.transform = normalXform;
+            faceScanVideoEl.style.webkitTransform = normalXform;
+        } else {
+            faceScanVideoEl.classList.remove('mobile-normal-angle');
+            faceScanVideoEl.style.transform = 'scaleX(-1)';
+            faceScanVideoEl.style.webkitTransform = 'scaleX(-1)';
+        }
         faceScanVideoEl.style.display = 'block';
         faceScanVideoEl.style.visibility = 'visible';
-        faceScanVideoEl.style.opacity = '1';
+        faceScanVideoEl.style.opacity = useMobileNormalAngle ? '0' : '1';
         faceScanVideoEl.classList.remove('ready');
     }
 
@@ -8074,9 +8095,8 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
         return;
     }
 
-    const isMob = _isMobileUA();
     const videoConstraints = isMob
-        ? { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }
+        ? { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 }, zoom: { ideal: 1.0 } }
         : { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } };
 
     const acquireStream = async () => {
@@ -8094,10 +8114,15 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
         } catch (e1) {
             if (!faceScanActive || myGen !== _faceScanGen) return null;
             try {
-                return await withTimeout(navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' } }), 3500);
+                return await withTimeout(navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } } }), 3500);
             } catch (e2) {
                 if (!faceScanActive || myGen !== _faceScanGen) return null;
-                return await withTimeout(navigator.mediaDevices.getUserMedia({ video: true }), 3500);
+                try {
+                    return await withTimeout(navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' } }), 3500);
+                } catch (e3) {
+                    if (!faceScanActive || myGen !== _faceScanGen) return null;
+                    return await withTimeout(navigator.mediaDevices.getUserMedia({ video: true }), 3500);
+                }
             }
         }
     };
@@ -8111,9 +8136,21 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
                 return;
             }
             faceScanStream = stream;
-            enforceCameraZoom(stream);
+            const zoomReadyPromise = enforceCameraZoom(stream);
 
             if (faceScanVideoEl) {
+                const revealNormalPreview = () => {
+                    if (!faceScanActive || myGen !== _faceScanGen || !faceScanVideoEl) return;
+                    if (useMobileNormalAngle) {
+                        faceScanVideoEl.classList.add('mobile-normal-angle');
+                        const normalXform = `scaleX(-1) scale(${MOBILE_NORMAL_CAM_ZOOM})`;
+                        faceScanVideoEl.style.transform = normalXform;
+                        faceScanVideoEl.style.webkitTransform = normalXform;
+                    }
+                    faceScanVideoEl.style.opacity = '1';
+                    faceScanVideoEl.classList.add('ready');
+                };
+
                 faceScanVideoEl.muted = true;
                 faceScanVideoEl.defaultMuted = true;
                 faceScanVideoEl.playsInline = true;
@@ -8124,22 +8161,15 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
                 faceScanVideoEl.srcObject = stream;
                 faceScanVideoEl.style.display = 'block';
                 faceScanVideoEl.style.visibility = 'visible';
-                faceScanVideoEl.style.opacity = '1';
-                faceScanVideoEl.classList.add('ready');
-                if (isMob || window.innerWidth <= 768) {
-                    faceScanVideoEl.classList.add('mobile-normal-angle');
-                } else {
-                    faceScanVideoEl.classList.remove('mobile-normal-angle');
-                }
 
                 faceScanVideoEl.onloadedmetadata = () => {
                     if (myGen !== _faceScanGen) return;
-                    enforceCameraZoom(stream);
-                    if (faceScanVideoEl) {
-                        const normalXform = (isMob || window.innerWidth <= 768) ? `scaleX(-1) scale(${MOBILE_NORMAL_CAM_ZOOM})` : 'scaleX(-1)';
-                        faceScanVideoEl.style.transform = normalXform;
-                        faceScanVideoEl.style.webkitTransform = normalXform;
-                    }
+                    Promise.race([
+                        enforceCameraZoom(stream),
+                        new Promise(res => setTimeout(res, 90))
+                    ]).then(() => {
+                        requestAnimationFrame(revealNormalPreview);
+                    });
                     if (faceScanVideoEl && faceScanVideoEl.paused) {
                         try { faceScanVideoEl.play().catch(() => {}); } catch(e) {}
                     }
@@ -8154,10 +8184,12 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
                 const startLoops = () => {
                     if (loopsStarted || !faceScanActive || myGen !== _faceScanGen) return;
                     loopsStarted = true;
-                    if (faceScanVideoEl) {
-                        faceScanVideoEl.style.opacity = '1';
-                        faceScanVideoEl.classList.add('ready');
-                    }
+                    Promise.race([
+                        zoomReadyPromise,
+                        new Promise(res => setTimeout(res, useMobileNormalAngle ? 90 : 0))
+                    ]).then(() => {
+                        requestAnimationFrame(revealNormalPreview);
+                    });
 
                     const WARMUP_MS = isMob ? ((faceScanIsReScan || faceScanIsSettings) ? 50 : 35) : 0;
                     if (faceScanTimerId) clearTimeout(faceScanTimerId);
@@ -8254,6 +8286,7 @@ function stopFaceScanFlow() {
         faceScanVideoEl.onloadedmetadata = null;
         // NOTE: Do NOT call .pause() on iOS Safari — keep element autoplay-eligible for seamless re-scan!
         faceScanVideoEl.classList.remove('ready');
+        faceScanVideoEl.style.opacity = '0';
         try { faceScanVideoEl.srcObject = null; } catch(e) {}
     }
     const scanner = faceScanVideoEl ? faceScanVideoEl.closest('.circular-scanner') : null;
@@ -9151,25 +9184,21 @@ document.addEventListener('DOMContentLoaded', () => {
     _initSettingsEnhancements();
 });
 
-// Background preload of face AI models (eager on PC, idle-friendly on mobile)
+// Idle background preload of face AI models (runs only after load & idle so UI buttons never lag)
 (function _idleFacePreload() {
     const doPreload = () => {
         if (typeof loadFaceModels === 'function') loadFaceModels();
     };
-    const isMob = (typeof _isMobileUA === 'function') && _isMobileUA();
-    const startWhenReady = () => {
-        if (!isMob) {
-            // PC: kick off model download + WebGL shader pre-compilation immediately
-            setTimeout(doPreload, 40);
-        } else if ('requestIdleCallback' in window) {
-            requestIdleCallback(doPreload, { timeout: 2500 });
+    const scheduleIdle = () => {
+        if ('requestIdleCallback' in window) {
+            requestIdleCallback(doPreload, { timeout: 3500 });
         } else {
-            setTimeout(doPreload, 1000);
+            setTimeout(doPreload, 1500);
         }
     };
-    if (document.readyState !== 'loading') {
-        startWhenReady();
+    if (document.readyState === 'complete') {
+        scheduleIdle();
     } else {
-        document.addEventListener('DOMContentLoaded', startWhenReady, { once: true });
+        window.addEventListener('load', scheduleIdle, { once: true });
     }
 })();
