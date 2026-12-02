@@ -202,14 +202,11 @@ const db = {
         return true;
     },
 
-    saveFace: async (faceUserId, descriptor, nickname, profilePic, descriptors = null) => {
+    saveFace: async (faceUserId, descriptor, nickname, profilePic) => {
         const dateTime = getISTDateTime();
-        const safeDescriptors = Array.isArray(descriptors) && descriptors.length > 0
-            ? descriptors
-            : (Array.isArray(descriptor) ? [descriptor] : []);
         if (useMongo && mongoDb) {
             try {
-                const face = { faceUserId, descriptor, descriptors: safeDescriptors, nickname, profilePic, dateTime };
+                const face = { faceUserId, descriptor, nickname, profilePic, dateTime };
                 await mongoDb.collection('faces').updateOne(
                     { faceUserId },
                     { $set: face },
@@ -223,7 +220,7 @@ const db = {
         // Fallback to JSON
         const data = readJSON();
         if (!data.faces) data.faces = {};
-        data.faces[faceUserId] = { descriptor, descriptors: safeDescriptors, nickname, profilePic, dateTime };
+        data.faces[faceUserId] = { descriptor, nickname, profilePic, dateTime };
         writeJSON(data);
         return data.faces[faceUserId];
     },
@@ -232,12 +229,7 @@ const db = {
         if (useMongo && mongoDb) {
             try {
                 const list = await mongoDb.collection('faces').find({}).toArray();
-                return list.map(f => ({
-                    ...f,
-                    descriptors: Array.isArray(f.descriptors) && f.descriptors.length > 0
-                        ? f.descriptors
-                        : (f.descriptor ? [f.descriptor] : [])
-                }));
+                return list;
             } catch (err) {
                 console.error("MongoDB getFaces error:", err.message);
             }
@@ -248,9 +240,6 @@ const db = {
         return Object.entries(data.faces).map(([faceUserId, val]) => ({
             faceUserId,
             descriptor: val.descriptor,
-            descriptors: Array.isArray(val.descriptors) && val.descriptors.length > 0
-                ? val.descriptors
-                : (val.descriptor ? [val.descriptor] : []),
             nickname: val.nickname,
             profilePic: val.profilePic,
             dateTime: val.dateTime
