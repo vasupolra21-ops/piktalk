@@ -7007,7 +7007,8 @@ async function extractFaceDescriptor(video) {
     if (!faceModelsLoaded || !video || video.readyState < 2) return null;
     if (!(video.videoWidth > 0) || !(video.videoHeight > 0)) return null;
 
-    const inputSize = FACE_DESC_SIZE;
+    const isMob = _isMobileUA() || window.innerWidth <= 768;
+    const inputSize = isMob ? FACE_DESC_SIZE : 192;
 
     try {
         const meta = getLetterboxedDetectionCanvas(video, inputSize);
@@ -7022,16 +7023,18 @@ async function extractFaceDescriptor(video) {
             const fastMeta = getLetterboxedDetectionCanvas(video, FACE_DETECT_SIZE);
             const rough = fastMeta ? await faceapi.detectSingleFace(fastMeta.canvas, lowOpts) : null;
             if (rough && rough.box) {
-                const zoomCanvas = _cropFaceRoiCanvas(video, rough.box, fastMeta, inputSize);
+                const zoomCanvas = _cropFaceRoiCanvas(video, rough.box, fastMeta, FACE_DESC_SIZE);
                 if (zoomCanvas) {
-                    det = await faceapi.detectSingleFace(zoomCanvas, opts).withFaceLandmarks().withFaceDescriptor();
+                    const zoomOpts = new faceapi.TinyFaceDetectorOptions({ inputSize: FACE_DESC_SIZE, scoreThreshold: 0.24 });
+                    det = await faceapi.detectSingleFace(zoomCanvas, zoomOpts).withFaceLandmarks().withFaceDescriptor();
                 }
             }
         } else if (det.detection && det.detection.box && det.detection.box.width < inputSize * 0.34) {
             // Distant face detected cleanly -> run 1 zoomed full-res ROI pass for crisp landmark alignment
-            const zoomCanvas = _cropFaceRoiCanvas(video, det.detection.box, meta, inputSize);
+            const zoomCanvas = _cropFaceRoiCanvas(video, det.detection.box, meta, FACE_DESC_SIZE);
             if (zoomCanvas) {
-                const zoomedDet = await faceapi.detectSingleFace(zoomCanvas, opts).withFaceLandmarks().withFaceDescriptor();
+                const zoomOpts = new faceapi.TinyFaceDetectorOptions({ inputSize: FACE_DESC_SIZE, scoreThreshold: 0.24 });
+                const zoomedDet = await faceapi.detectSingleFace(zoomCanvas, zoomOpts).withFaceLandmarks().withFaceDescriptor();
                 if (zoomedDet && zoomedDet.descriptor) det = zoomedDet;
             }
         }
@@ -7420,17 +7423,17 @@ function runFaceScanOverlay(ts) {
 
     const isCameraStreaming = video && video.readyState >= 2;
 
-    // Frame-rate-independent progress (% per second): fast & crisp on PC, smooth on mobile
+    // Frame-rate-independent progress (% per second): ultra-snappy on PC, smooth on mobile
     if (isCameraStreaming && !faceScanLivenessVerified) {
         const isMob = _isMobileUA() || window.innerWidth <= 768;
         const pctPerSec = faceCapturedDescriptor
-            ? (isMob ? 130 : 380)
-            : (isMob ? 95 : 190);
+            ? (isMob ? 130 : 600)
+            : (isMob ? 95 : 280);
         const cap = faceCapturedDescriptor ? 100 : 90; // Wait cleanly at 90% until 128-dim descriptor is ready
         if (faceScanFaceInFrame) {
             faceScanLivenessDisplayProgress = Math.min(cap, faceScanLivenessDisplayProgress + pctPerSec * dt);
         } else if (faceScanLivenessDisplayProgress < 20) {
-            faceScanLivenessDisplayProgress = Math.min(20, faceScanLivenessDisplayProgress + (isMob ? 35 : 80) * dt);
+            faceScanLivenessDisplayProgress = Math.min(20, faceScanLivenessDisplayProgress + (isMob ? 35 : 120) * dt);
         }
     } else if (!faceScanFaceInFrame && !faceScanLivenessVerified && faceScanLivenessDisplayProgress > 0) {
         faceScanLivenessDisplayProgress = Math.max(0, faceScanLivenessDisplayProgress - 25 * dt);
@@ -7578,7 +7581,8 @@ async function runFaceScanLoop(gen) {
 
     faceScanIsProcessing = true;
     const faceNotFoundEl = document.getElementById(faceScanIsSettings ? 'settings-face-not-found' : 'face-not-found');
-    const neededSamples = 2;
+    const pcGotHighQualityFirst = !isMobileDevice && _descriptorSamples.length === 1 && (_descriptorSampleWeights[0] || 0) >= 0.62;
+    const neededSamples = pcGotHighQualityFirst ? 1 : 2;
     let nextDelay = loopDelay;
 
     try {
@@ -7601,8 +7605,12 @@ async function runFaceScanLoop(gen) {
                 if (fullDet.reason === 'too_far') guidanceText = 'Move slightly closer...';
                 else if (fullDet.reason === 'bad_landmarks') guidanceText = 'Keep face well lit...';
             }
+        } else if (!isMobileDevice && faceCapturedDescriptor) {
+            // PC already has descriptor — skip extra GPU neural pass while progress bar finishes cleanly
+            hasFace = true;
+            nextDelay = 60;
         } else {
-            // Once samples are captured, use a lightweight presence check at relaxed cadence so UI stays silky 60/120fps
+            // Once samples are captured on mobile, use a lightweight presence check at relaxed cadence
             nextDelay = isMobileDevice ? 180 : 120;
             const detection = await detectFaceFast(video);
             if (!faceScanActive || faceScanLivenessVerified || activeGen !== _faceScanGen) return;
@@ -9149,16 +9157,16 @@ document.addEventListener('DOMContentLoaded', () => {
     _initSettingsEnhancements();
 });
 
-// Idle background preload of face AI models (runs after load & idle so UI/camera stays responsive)
+// Idle background preload of face AI models (runs after load so home buttons stay instant while weights download early)
 (function _idleFacePreload() {
     const doPreload = () => {
         if (typeof loadFaceModels === 'function') loadFaceModels();
     };
     const scheduleIdle = () => {
         if ('requestIdleCallback' in window) {
-            requestIdleCallback(doPreload, { timeout: 3500 });
+            requestIdleCallback(doPreload, { timeout: 1200 });
         } else {
-            setTimeout(doPreload, 1500);
+            setTimeout(doPreload, 400);
         }
     };
     if (document.readyState === 'complete') {
