@@ -6917,25 +6917,37 @@ function _ensureCanvas2d(isRoi, targetSize) {
     return { canvas: _downscaleCanvas, ctx: _downscaleCtx };
 }
 
-// Letterbox full camera frame inside targetSize x targetSize so off-center/tilted heads never clip
-function getLetterboxedDetectionCanvas(video, targetSize = FACE_DETECT_SIZE) {
+const MOBILE_NORMAL_CAM_ZOOM = 1.28; // converts wide mobile front-camera FOV into natural normal selfie angle
+
+// Fit camera frame (normal-cropped on mobile, full frame on PC/fallback) cleanly inside targetSize x targetSize
+function getLetterboxedDetectionCanvas(video, targetSize = FACE_DETECT_SIZE, cropFactorOverride = null) {
     if (!video || video.readyState < 2) return null;
     const vw = video.videoWidth || 0;
     const vh = video.videoHeight || 0;
     if (vw <= 0 || vh <= 0) return null;
 
+    const isMob = _isMobileUA() || window.innerWidth <= 768;
+    const cropFactor = (cropFactorOverride !== null)
+        ? cropFactorOverride
+        : (isMob ? (1 / MOBILE_NORMAL_CAM_ZOOM) : 1.0);
+
+    const srcW = vw * cropFactor;
+    const srcH = vh * cropFactor;
+    const srcX = (vw - srcW) / 2;
+    const srcY = (vh - srcH) / 2;
+
     const { canvas, ctx } = _ensureCanvas2d(false, targetSize);
-    const scale = targetSize / Math.max(vw, vh);
-    const dw = vw * scale;
-    const dh = vh * scale;
+    const scale = targetSize / Math.max(srcW, srcH);
+    const dw = srcW * scale;
+    const dh = srcH * scale;
     const dx = (targetSize - dw) / 2;
     const dy = (targetSize - dh) / 2;
 
     try {
         ctx.fillStyle = '#0f172a';
         ctx.fillRect(0, 0, targetSize, targetSize);
-        ctx.drawImage(video, 0, 0, vw, vh, dx, dy, dw, dh);
-        return { canvas, scale, dx, dy, vw, vh, targetSize };
+        ctx.drawImage(video, srcX, srcY, srcW, srcH, dx, dy, dw, dh);
+        return { canvas, scale, dx, dy, vw, vh, srcX, srcY, targetSize };
     } catch(e) {
         return null;
     }
@@ -6948,9 +6960,9 @@ function getDownscaledDetectionCanvas(video, targetSize = FACE_DETECT_SIZE) {
 
 // Conditional full-res padded ROI zoom (runs only when user's face is small/far in frame)
 function _cropFaceRoiCanvas(video, box, meta, outSize) {
-    const { vw, vh, scale, dx: mapDx, dy: mapDy } = meta;
-    const vx = (box.x - mapDx) / scale;
-    const vy = (box.y - mapDy) / scale;
+    const { vw, vh, scale, dx: mapDx, dy: mapDy, srcX = 0, srcY = 0 } = meta;
+    const vx = srcX + (box.x - mapDx) / scale;
+    const vy = srcY + (box.y - mapDy) / scale;
     const vBoxW = box.width / scale;
     const vBoxH = box.height / scale;
     if (vBoxW <= 8 || vBoxH <= 8) return null;
@@ -7027,9 +7039,9 @@ async function extractFaceDescriptor(video) {
         let det = await faceapi.detectSingleFace(meta.canvas, opts).withFaceLandmarks().withFaceDescriptor();
 
         if (!det) {
-            // Fast 160 fallback locate when face is angled or lower contrast
+            // Fast 160 fallback locate across full sensor frame when face is very close or steeply angled
             const lowOpts = new faceapi.TinyFaceDetectorOptions({ inputSize: FACE_DETECT_SIZE, scoreThreshold: 0.20 });
-            const fastMeta = getLetterboxedDetectionCanvas(video, FACE_DETECT_SIZE);
+            const fastMeta = getLetterboxedDetectionCanvas(video, FACE_DETECT_SIZE, 1.0);
             const rough = fastMeta ? await faceapi.detectSingleFace(fastMeta.canvas, lowOpts) : null;
             if (rough && rough.box) {
                 const zoomCanvas = _cropFaceRoiCanvas(video, rough.box, fastMeta, inputSize);
@@ -7886,7 +7898,9 @@ function saveBiometrics(signature, video) {
         
         const vw = video.videoWidth || 0;
         const vh = video.videoHeight || 0;
-        const size = Math.min(vw || 300, vh || 300) || 300;
+        const isMob = _isMobileUA() || window.innerWidth <= 768;
+        const baseSize = Math.min(vw || 300, vh || 300) || 300;
+        const size = isMob ? (baseSize / MOBILE_NORMAL_CAM_ZOOM) : baseSize;
         const sx = ((vw || 300) - size) / 2;
         const sy = ((vh || 300) - size) / 2;
         
@@ -7956,8 +7970,11 @@ function enforceCameraZoom(stream) {
             if (track && track.readyState === 'live' && track.getCapabilities && track.applyConstraints) {
                 const caps = track.getCapabilities();
                 if (caps && caps.zoom) {
-                    const minZoom = (typeof caps.zoom.min === 'number') ? caps.zoom.min : 1;
-                    track.applyConstraints({ advanced: [{ zoom: minZoom }] }).catch(() => {});
+                    const minZ = (typeof caps.zoom.min === 'number') ? caps.zoom.min : 1;
+                    const maxZ = (typeof caps.zoom.max === 'number') ? caps.zoom.max : 1;
+                    // Clamp to normal 1.0x lens angle instead of dropping into <1.0 ultra-wide mode
+                    const normalZoom = Math.min(maxZ, Math.max(minZ, 1.0));
+                    track.applyConstraints({ advanced: [{ zoom: normalZoom }] }).catch(() => {});
                 }
             }
         } catch(e) {}
@@ -8059,7 +8076,7 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
 
     const isMob = _isMobileUA();
     const videoConstraints = isMob
-        ? { facingMode: 'user', width: { ideal: 480 }, height: { ideal: 480 } }
+        ? { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }
         : { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } };
 
     const acquireStream = async () => {
@@ -8109,13 +8126,19 @@ function startFaceScanFlow(isSettings = false, isReScan = false) {
                 faceScanVideoEl.style.visibility = 'visible';
                 faceScanVideoEl.style.opacity = '1';
                 faceScanVideoEl.classList.add('ready');
+                if (isMob || window.innerWidth <= 768) {
+                    faceScanVideoEl.classList.add('mobile-normal-angle');
+                } else {
+                    faceScanVideoEl.classList.remove('mobile-normal-angle');
+                }
 
                 faceScanVideoEl.onloadedmetadata = () => {
                     if (myGen !== _faceScanGen) return;
                     enforceCameraZoom(stream);
                     if (faceScanVideoEl) {
-                        faceScanVideoEl.style.transform = 'scaleX(-1)';
-                        faceScanVideoEl.style.webkitTransform = 'scaleX(-1)';
+                        const normalXform = (isMob || window.innerWidth <= 768) ? `scaleX(-1) scale(${MOBILE_NORMAL_CAM_ZOOM})` : 'scaleX(-1)';
+                        faceScanVideoEl.style.transform = normalXform;
+                        faceScanVideoEl.style.webkitTransform = normalXform;
                     }
                     if (faceScanVideoEl && faceScanVideoEl.paused) {
                         try { faceScanVideoEl.play().catch(() => {}); } catch(e) {}
