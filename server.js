@@ -320,40 +320,159 @@ app.use(express.static(path.join(__dirname, 'public'), {
 }));
 
 // ══════════════════════════════════════════════════════════════
-// CROSS-DEVICE FACE REGISTRY (server-side in-memory store)
+// CROSS-DEVICE MULTI-POSE FACE REGISTRY (server-side store)
 // ══════════════════════════════════════════════════════════════
 
-// Map: faceUserId -> { faceUserId, descriptor: number[], nickname, profilePic, updatedAt }
+// Map: faceUserId -> { faceUserId, descriptor: number[], descriptors: number[][], nickname, profilePic, updatedAt }
 const faceRegistry = new Map();
 
-// Load faces from database on startup with deduplication
+const FACE_MATCH_THRESHOLD        = 0.455; // calibrated for ROI-aligned + L2-normalized 128-d descriptors across poses/expressions
+const FACE_MARGIN_MATCH_THRESHOLD = 0.478; // extended boundary only when margin over 2nd closest user is clear
+const FACE_MARGIN_MIN_GAP         = 0.09;  // minimum gap to 2nd closest person for margin match
+const FACE_MAX_EXEMPLARS          = 10;    // max distinct pose/expression/camera exemplars per user
+const FACE_EXEMPLAR_COHESION_MAX  = 0.50;  // reject corrupted outliers unrelated to anchor pose
+const FACE_EXEMPLAR_DUP_DIST      = 0.11;  // skip near-identical exemplars so gallery stays diverse
+const FACE_NAMED_DEDUP_DIST       = 0.28;  // auto-merge two named entries only when clearly identical person
+
+// L2-normalize a 128-dim descriptor array; returns null if invalid
+function normalizeDescriptor(desc) {
+    if (!Array.isArray(desc) || desc.length !== 128) return null;
+    let normSq = 0;
+    const out = new Array(128);
+    for (let i = 0; i < 128; i++) {
+        const v = Number(desc[i]);
+        if (!Number.isFinite(v)) return null;
+        out[i] = v;
+        normSq += v * v;
+    }
+    const norm = Math.sqrt(normSq);
+    if (norm <= 1e-8) return null;
+    for (let i = 0; i < 128; i++) out[i] /= norm;
+    return out;
+}
+
+// Euclidean distance between two equal-length number arrays
+function euclidDist(a, b) {
+    let sum = 0;
+    for (let i = 0; i < a.length; i++) {
+        const d = a[i] - b[i];
+        sum += d * d;
+    }
+    return Math.sqrt(sum);
+}
+
+// Compute L2-normalized centroid across a gallery of descriptors
+function computeCentroidDescriptor(samples) {
+    if (!samples || samples.length === 0) return null;
+    if (samples.length === 1) return normalizeDescriptor(samples[0]);
+    const sum = new Array(128).fill(0);
+    let count = 0;
+    for (const s of samples) {
+        const n = normalizeDescriptor(s);
+        if (!n) continue;
+        for (let i = 0; i < 128; i++) sum[i] += n[i];
+        count++;
+    }
+    if (count === 0) return null;
+    for (let i = 0; i < 128; i++) sum[i] /= count;
+    return normalizeDescriptor(sum);
+}
+
+// Merge existing and incoming pose exemplars, keeping anchor + up to FACE_MAX_EXEMPLARS diverse poses
+function mergeExemplarGalleries(existingList, incomingList) {
+    const gallery = [];
+    const addIfValid = (raw) => {
+        const vec = normalizeDescriptor(raw);
+        if (!vec) return;
+        if (gallery.length === 0) {
+            gallery.push(vec);
+            return;
+        }
+        // Reject extreme outlier relative to anchor
+        if (euclidDist(gallery[0], vec) >= FACE_EXEMPLAR_COHESION_MAX) return;
+        // Skip near-duplicates to preserve pose/angle/expression diversity
+        const tooClose = gallery.some(e => euclidDist(e, vec) < FACE_EXEMPLAR_DUP_DIST);
+        if (tooClose) return;
+        if (gallery.length >= FACE_MAX_EXEMPLARS) {
+            // Keep anchor at index 0, rotate oldest non-anchor pose
+            gallery.splice(1, 1);
+        }
+        gallery.push(vec);
+    };
+
+    if (Array.isArray(existingList)) existingList.forEach(addIfValid);
+    if (Array.isArray(incomingList)) incomingList.forEach(addIfValid);
+    return gallery;
+}
+
+// Score how closely a user's multi-pose gallery matches one or more scan query descriptors
+function scoreEntryAgainstQueries(entry, queryDescs) {
+    const gallery = [];
+    if (Array.isArray(entry.descriptors)) {
+        for (const d of entry.descriptors) {
+            const n = normalizeDescriptor(d);
+            if (n) gallery.push(n);
+        }
+    }
+    const centroid = normalizeDescriptor(entry.descriptor);
+    if (gallery.length === 0 && centroid) gallery.push(centroid);
+    if (gallery.length === 0) return Infinity;
+
+    let bestQueryScore = Infinity;
+    for (const q of queryDescs) {
+        let min1 = Infinity;
+        let min2 = Infinity;
+        for (const ex of gallery) {
+            const d = euclidDist(ex, q);
+            if (d < min1) {
+                min2 = min1;
+                min1 = d;
+            } else if (d < min2) {
+                min2 = d;
+            }
+        }
+        const cDist = centroid ? euclidDist(centroid, q) : min1;
+        let score = min1;
+        if (gallery.length >= 2 && Number.isFinite(min2)) {
+            const support = Math.min((min1 + min2) / 2, cDist);
+            score = min1 * 0.72 + support * 0.28;
+        }
+        if (score < bestQueryScore) bestQueryScore = score;
+    }
+    return bestQueryScore;
+}
+
+// Load faces from database on startup with safe deduplication
 async function initFaceRegistry() {
     try {
         const saved = await db.getFaces();
         for (const f of saved) {
-            if (!Array.isArray(f.descriptor) || f.descriptor.length !== 128) continue;
+            const normMain = normalizeDescriptor(f.descriptor);
+            const gallery = mergeExemplarGalleries(f.descriptors, normMain ? [normMain] : []);
+            const centroid = computeCentroidDescriptor(gallery) || normMain;
+            if (!centroid) continue;
+
             let duplicateId = null;
             for (const [existingId, entry] of faceRegistry.entries()) {
-                if (entry.descriptor && euclidDist(entry.descriptor, f.descriptor) < 0.22) {
+                if (entry.descriptor && euclidDist(entry.descriptor, centroid) < FACE_NAMED_DEDUP_DIST) {
                     duplicateId = existingId;
                     break;
                 }
             }
 
             if (duplicateId) {
-                console.log(`👤 Pruning duplicate face in database: ${f.faceUserId} matches ${duplicateId}`);
+                console.log(`👤 Merging duplicate face in database: ${f.faceUserId} into ${duplicateId}`);
                 const existing = faceRegistry.get(duplicateId);
-                if (!existing.nickname && f.nickname) {
-                    existing.nickname = f.nickname;
-                }
-                if (!existing.profilePic && f.profilePic) {
-                    existing.profilePic = f.profilePic;
-                }
+                if (!existing.nickname && f.nickname) existing.nickname = f.nickname;
+                if (!existing.profilePic && f.profilePic) existing.profilePic = f.profilePic;
+                existing.descriptors = mergeExemplarGalleries(existing.descriptors, gallery);
+                existing.descriptor = computeCentroidDescriptor(existing.descriptors) || existing.descriptor;
                 try { await db.deleteFace(f.faceUserId); } catch(e) {}
             } else {
                 faceRegistry.set(f.faceUserId, {
                     faceUserId: f.faceUserId,
-                    descriptor: f.descriptor,
+                    descriptor: centroid,
+                    descriptors: gallery,
                     nickname: f.nickname || '',
                     profilePic: f.profilePic || null,
                     updatedAt: Date.now()
@@ -367,81 +486,122 @@ async function initFaceRegistry() {
 }
 initFaceRegistry();
 
-// Euclidean distance between two number arrays
-function euclidDist(a, b) {
-    let sum = 0;
-    for (let i = 0; i < a.length; i++) sum += (a[i] - b[i]) ** 2;
-    return Math.sqrt(sum);
-}
-
-const FACE_MATCH_THRESHOLD = 0.33; // calibrated: same person centroid: 0.12-0.26, different people: >=0.34
-
-// POST /api/face/register  — save or update a face profile
+// POST /api/face/register  — save or update a multi-pose face profile
 app.post('/api/face/register', async (req, res) => {
-    const { faceUserId, descriptor, nickname, profilePic } = req.body;
-    if (!faceUserId || !Array.isArray(descriptor) || descriptor.length !== 128) {
+    const { faceUserId, descriptor, descriptors, nickname, profilePic } = req.body || {};
+    const normMain = normalizeDescriptor(descriptor);
+    const incomingRaw = Array.isArray(descriptors) ? descriptors.slice(0, FACE_MAX_EXEMPLARS) : [];
+    if (!faceUserId || (!normMain && incomingRaw.length === 0)) {
         return res.status(400).json({ error: 'Invalid payload' });
     }
 
-    // Check if this face already exists under a different faceUserId (same person)
-    // Remove duplicate only when practically identical (< 0.22)
+    const incomingGallery = mergeExemplarGalleries(incomingRaw, normMain ? [normMain] : []);
+    if (incomingGallery.length === 0) {
+        return res.status(400).json({ error: 'Invalid descriptor array' });
+    }
+    const checkVec = computeCentroidDescriptor(incomingGallery) || incomingGallery[0];
+
+    const existingSelf = faceRegistry.get(faceUserId);
+    let mergedDescriptors = mergeExemplarGalleries(existingSelf ? existingSelf.descriptors : [], incomingGallery);
+    let finalNickname = (typeof nickname === 'string' && nickname.trim()) ? nickname.trim() : (existingSelf ? existingSelf.nickname : '');
+    let finalPic = profilePic || (existingSelf ? existingSelf.profilePic : null);
+
+    // Deduplicate only clearly identical entries or unnamed ghost records from aborted scans
     for (const [existingId, entry] of faceRegistry.entries()) {
-        if (existingId !== faceUserId && entry.descriptor) {
-            const dist = euclidDist(entry.descriptor, descriptor);
-            if (dist < 0.22) {
-                console.log(`👤 Merging duplicate face on server: removing ${existingId} ("${entry.nickname}") in favor of ${faceUserId} ("${nickname}")`);
-                faceRegistry.delete(existingId);
-                try {
-                    await db.deleteFace(existingId);
-                } catch(e) {}
-            }
+        if (existingId === faceUserId || !entry.descriptor) continue;
+        const dist = scoreEntryAgainstQueries(entry, [checkVec]);
+        const isUnnamedGhost = !entry.nickname || !entry.nickname.trim();
+        const mergeLimit = isUnnamedGhost ? 0.40 : FACE_NAMED_DEDUP_DIST;
+        if (dist < mergeLimit) {
+            console.log(`👤 Merging duplicate face on server: removing ${existingId} ("${entry.nickname}") into ${faceUserId} ("${finalNickname}") [dist=${dist.toFixed(3)}]`);
+            mergedDescriptors = mergeExemplarGalleries(mergedDescriptors, entry.descriptors || [entry.descriptor]);
+            if (!finalNickname && entry.nickname) finalNickname = entry.nickname;
+            if (!finalPic && entry.profilePic) finalPic = entry.profilePic;
+            faceRegistry.delete(existingId);
+            try { await db.deleteFace(existingId); } catch(e) {}
         }
     }
 
+    const finalCentroid = computeCentroidDescriptor(mergedDescriptors) || checkVec;
     faceRegistry.set(faceUserId, {
         faceUserId,
-        descriptor,
-        nickname: nickname || '',
-        profilePic: profilePic || null,
+        descriptor: finalCentroid,
+        descriptors: mergedDescriptors,
+        nickname: finalNickname || '',
+        profilePic: finalPic || null,
         updatedAt: Date.now()
     });
-    // Persist to database
     try {
-        await db.saveFace(faceUserId, descriptor, nickname || '', profilePic || null);
+        await db.saveFace(faceUserId, finalCentroid, finalNickname || '', finalPic || null, mergedDescriptors);
     } catch (e) {
         console.error("Failed to save face profile to database:", e);
     }
-    res.json({ ok: true });
+    res.json({ ok: true, exemplarCount: mergedDescriptors.length, descriptors: mergedDescriptors, descriptor: finalCentroid });
 });
 
-// POST /api/face/match  — find nearest registered face
+// POST /api/face/match  — find nearest registered face across multi-pose gallery
 app.post('/api/face/match', (req, res) => {
-    const { descriptor, isReScan, originUserId } = req.body;
-    if (!Array.isArray(descriptor) || descriptor.length !== 128) {
+    const { descriptor, descriptors } = req.body || {};
+    const queryDescs = [];
+    const normMain = normalizeDescriptor(descriptor);
+    if (normMain) queryDescs.push(normMain);
+    if (Array.isArray(descriptors)) {
+        for (const d of descriptors.slice(0, 5)) {
+            const n = normalizeDescriptor(d);
+            if (n) queryDescs.push(n);
+        }
+    }
+    if (queryDescs.length === 0) {
         return res.status(400).json({ error: 'Invalid descriptor' });
     }
 
     let best = null;
     let bestDist = Infinity;
+    let secondBestDist = Infinity;
+    let candidateCount = 0;
+
     for (const entry of faceRegistry.values()) {
         // Only match profiles that have a valid descriptor and a non-empty registered nickname
         if (!entry.descriptor || !entry.nickname || !entry.nickname.trim()) continue;
-        const d = euclidDist(entry.descriptor, descriptor);
-
-        // If re-scanning from a displayed user, require strict < 0.25 to match that same user
-        const allowedDist = (isReScan && originUserId && entry.faceUserId === originUserId) ? 0.25 : FACE_MATCH_THRESHOLD;
-
-        if (d < allowedDist && d < bestDist) {
+        candidateCount++;
+        const d = scoreEntryAgainstQueries(entry, queryDescs);
+        if (d < bestDist) {
+            secondBestDist = bestDist;
             bestDist = d;
             best = entry;
+        } else if (d < secondBestDist) {
+            secondBestDist = d;
         }
     }
 
-    if (best) {
-        res.json({ matched: true, faceUserId: best.faceUserId, nickname: best.nickname, profilePic: best.profilePic, distance: bestDist });
+    const clearMargin = (candidateCount >= 2 && (secondBestDist - bestDist) >= FACE_MARGIN_MIN_GAP);
+    const accepted = best && (
+        bestDist < FACE_MATCH_THRESHOLD ||
+        (clearMargin && bestDist < FACE_MARGIN_MATCH_THRESHOLD)
+    );
+
+    if (accepted) {
+        res.json({
+            matched: true,
+            faceUserId: best.faceUserId,
+            nickname: best.nickname,
+            profilePic: best.profilePic,
+            distance: bestDist,
+            descriptor: best.descriptor,
+            descriptors: best.descriptors || [best.descriptor]
+        });
     } else {
-        res.json({ matched: false });
+        res.json({ matched: false, bestDistance: Number.isFinite(bestDist) ? bestDist : null });
     }
+});
+
+// POST /api/face/delete  — remove registered face credentials if requested by user
+app.post('/api/face/delete', async (req, res) => {
+    const { faceUserId } = req.body || {};
+    if (!faceUserId) return res.status(400).json({ error: 'Missing faceUserId' });
+    faceRegistry.delete(faceUserId);
+    try { await db.deleteFace(faceUserId); } catch(e) {}
+    res.json({ ok: true });
 });
 
 // Route for homepage
